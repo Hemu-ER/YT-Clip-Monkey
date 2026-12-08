@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YT Clip Monkey
 // @namespace    local.yt-clip-monkey
-// @version      1.2.0
+// @version      1.3.0
 // @description  Save a selected YouTube clip using a local helper. Requires YT Clip Monkey Helper.
 // @description:ko 유튜브에서 시작점과 종료점을 지정해 로컬 도우미로 MP4를 저장합니다.
 // @match        https://www.youtube.com/*
@@ -26,7 +26,7 @@
       button{cursor:pointer;color:#f4f4f4;background:#333;border:1px solid #555;border-radius:7px;padding:8px 10px}
       button:hover{background:#494949}button:disabled{opacity:.45;cursor:not-allowed}
       #toggle{display:block;margin-left:auto;background:#e6e6e6;color:#171717;font-weight:700;border:0;box-shadow:0 3px 18px #0005}
-      #panel{width:min(340px,calc(100vw - 36px));background:#191919;border:1px solid #444;border-radius:12px;padding:14px;margin-bottom:8px;box-shadow:0 6px 24px #0008}
+      #panel{max-height:calc(100vh - 85px);overflow:auto;width:min(360px,calc(100vw - 36px));background:#191919;border:1px solid #444;border-radius:12px;padding:14px;margin-bottom:8px;box-shadow:0 6px 24px #0008}
       [hidden]{display:none!important}h3{margin:0 0 12px;font-size:16px;display:flex;align-items:center;justify-content:space-between}
       label{display:block;font-size:12px;color:#bdbdbd;margin:10px 0 5px}
       input,select{background:#292929;border:1px solid #555;color:#fff;border-radius:7px;padding:8px;width:100%;min-width:0}
@@ -35,26 +35,139 @@
       #status{font-size:12px;line-height:1.5;color:#d2d2d2;overflow-wrap:anywhere;margin-top:10px;min-height:18px}
       #length{color:#aaa;font-size:12px;margin-top:7px}
       .link{color:#aaa;background:none;border:0;font-size:12px;padding:4px}
+      .fine{display:flex;gap:4px;margin-top:4px}.fine button{flex:1;padding:4px;font-size:12px}
+      #folderText{font-size:12px;overflow-wrap:anywhere;color:#aaa}
+      #progress{width:100%;margin-top:8px;accent-color:#dc2626}
+      .muted{font-size:12px;color:#aaa;margin:5px 0}.actions{display:flex;gap:6px;margin-top:8px}.actions button{flex:1}
       a{color:#ddd}button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid #9bd}
     </style>
     <section id="panel" hidden aria-label="구간 저장">
       <h3>구간 저장 <button id="pair" class="link" type="button">연결 설정</button></h3>
       <label for="start">시작 시간</label>
       <div class="row"><input id="start" placeholder="0:00.000" value="0:00.000"><button id="markStart" type="button">현재 위치</button></div>
+      <div class="fine"><button id="s-1">−1초</button><button id="s-.1">−0.1</button><button id="s.1">+0.1</button><button id="s1">+1초</button></div>
       <label for="end">종료 시간</label>
       <div class="row"><input id="end" placeholder="0:10.000"><button id="markEnd" type="button">현재 위치</button></div>
+      <div class="fine"><button id="e-1">−1초</button><button id="e-.1">−0.1</button><button id="e.1">+0.1</button><button id="e1">+1초</button></div>
       <div id="length">구간 길이 —</div>
-      <label for="quality">최대 해상도 · MP4</label>
-      <select id="quality"><option value="1080">1080p</option><option value="720">720p</option><option value="480">480p</option></select>
+      <div class="actions"><button id="preview">구간 미리보기</button><button id="repeat" aria-pressed="false">반복 꺼짐</button><button id="whole">전체 구간</button></div>
+      <label for="quality">최대 화질 · MP4 <button id="refresh" class="link">화질 새로 확인</button></label>
+      <select id="quality"><option value="best">최고 화질</option><option value="4320">4320p (8K)</option><option value="2160">2160p (4K)</option><option value="1440">1440p (QHD)</option><option value="1080">1080p (FHD)</option><option value="720">720p (HD)</option><option value="480">480p</option><option value="360">360p</option><option value="240">240p</option><option value="144">144p</option></select>
+      <div id="qualityNote" class="muted">영상 화질 확인 전</div>
+      <label for="filename">파일명 · MP4</label><input id="filename" placeholder="영상 제목 + 구간" maxlength="160">
+      <div class="row"><span id="folderText">저장 폴더: 연결 확인 전</span><button id="settings" class="link">변경</button></div>
+      <div id="folderPanel" hidden><label for="folder">로컬 저장 폴더</label><input id="folder" placeholder="D:\\Videos\\Clips"><div class="actions"><button id="browse">폴더 선택</button><button id="saveFolder">경로 저장</button></div></div>
       <button id="save" type="button">구간 다운로드</button>
-      <div id="status" role="status" aria-live="polite">시작점과 종료점을 지정해.</div>
+      <progress id="progress" max="100" hidden></progress><div class="actions"><button id="cancel" hidden>다운로드 취소</button><button id="openFolder" hidden>저장 폴더 열기</button></div>
+      <div id="connection" class="muted">도우미 연결 미확인</div><div id="status" role="status" aria-live="polite">시작점과 종료점을 지정해.</div>
       <a id="setup" href="${API}/" target="_blank" rel="noopener noreferrer" style="font-size:12px">로컬 도우미 연결 페이지</a>
     </section>
     <button id="toggle" type="button" aria-expanded="false">✂ 구간 저장</button>`;
   const $ = id => shadow.getElementById(id);
   const status = msg => { $('status').textContent = msg; };
   let token = GM_getValue('pairingToken', '');
-  let active = false, previousVideo = '';
+  let active = false, previousVideo = '', activeJob = '', completedJob = '', heights = null, preference = GM_getValue('qualityPreference','1080'), formatSeq = 0, helperReady = false;
+  let previewState = null, repeat = false, title = '';
+  const defaultHeights = [4320,2160,1440,1080,720,480,360,240,144];
+  function renderQualities(){
+    const available = heights || defaultHeights;
+    const all = [...new Set([...defaultHeights,...available, ...(preference==='best'?[]:[Number(preference)])])].filter(Number.isFinite).sort((a,b)=>b-a);
+    $('quality').replaceChildren(new Option('원본 최고 화질','best'));
+    for(const h of all){
+      const option = new Option(h+'p'+(heights&&!available.includes(h)?' · 미지원':''),String(h));
+      option.disabled=!!heights&&!available.includes(h);
+      $('quality').add(option);
+    }
+    const chosen=preference==='best'?'best':(heights?String(available.find(h=>h<=Number(preference))||''):preference);
+    $('quality').value=chosen;
+    $('qualityNote').textContent=!heights?'화질 미확인 · 다운로드 시 선택한 화질 이하로 시도':
+      chosen===''?'선호 화질 이하의 영상이 없어. 다른 화질을 선택해.':
+      chosen!==preference?'선호 '+preference+'p → '+chosen+'p (이 영상만)':
+      '지원 최대 '+available[0]+'p';
+  }
+  async function health(){
+    if(!token){helperReady=false;$('connection').textContent='연결 키 필요';return false;}
+    let h;try{h=await request('GET','/health');}catch(e){helperReady=false;$('connection').textContent='도우미 연결 실패';throw e;}
+    helperReady=Array.isArray(h.features)&&h.features.includes('formats');
+    if(!helperReady){$('connection').textContent='도우미 업데이트 필요';throw new Error('로컬 도우미를 v1.3.0 이상으로 업데이트해.');}
+    $('connection').textContent='도우미 연결됨 · v'+(h.version||'1.3.0');
+    updateFolder(h.folder);return true;
+  }
+  function updateFolder(folder){$('folder').value=folder;$('folderText').textContent='저장 폴더: '+folder;}
+  async function refreshFormats(){
+    const id=videoId(),seq=++formatSeq;
+    if(!id||!token)return;
+    $('refresh').disabled=true;$('qualityNote').textContent='지원 화질 확인 중…';
+    try{
+      await health();
+      const result=await request('POST','/formats',{video:id},55000);
+      if(seq!==formatSeq||id!==videoId())return;
+      heights=result.heights.filter(h=>Number.isInteger(h)&&h>0).sort((a,b)=>b-a);
+      if(!heights.length)throw new Error('다운로드 가능한 화질 없음');
+      title=result.title||'';
+      renderQualities();
+    }catch(e){
+      if(seq===formatSeq){heights=null;renderQualities();$('qualityNote').textContent='화질 확인 실패 · '+e.message;}
+    }finally{if(seq===formatSeq)$('refresh').disabled=false;}
+  }
+  function stopPreview(pause=true){
+    if(previewState&&pause)previewState.player.pause();
+    previewState=null;$('preview').textContent='구간 미리보기';
+  }
+  function range(){
+    const a=parseTime($('start').value),b=parseTime($('end').value),v=player();
+    if(!v||!Number.isFinite(a)||!Number.isFinite(b)||a<0||b<=a||b>v.duration||!Number.isFinite(v.duration))return null;
+    return {a,b,v};
+  }
+  async function preview(){
+    if(previewState){stopPreview();return;}
+    const r=range();if(!r||adPlaying()){status('유효한 영상 구간을 지정해.');return;}
+    const {a,b,v}=r;
+    v.currentTime=a;previewState={player:v,start:a,end:b,id:videoId()};
+    $('preview').textContent='미리보기 중지';
+    try{await v.play();}catch(e){stopPreview(false);status('미리보기 재생 실패');}
+  }
+  $('preview').addEventListener('click',preview);
+  $('whole').addEventListener('click',()=>{
+    const v=player();if(!v||adPlaying()||!Number.isFinite(v.duration)||v.duration<=0||v.duration>7200){status('전체 구간은 2시간 이하의 일반 영상에서 지원해.');return;}
+    stopPreview();$('start').value=fmt(0);$('end').value=fmt(v.duration);updateLength();
+  });
+  $('repeat').addEventListener('click',()=>{repeat=!repeat;$('repeat').textContent=repeat?'반복 켜짐':'반복 꺼짐';$('repeat').setAttribute('aria-pressed',String(repeat));});
+  function previewTick(){
+    const p=previewState;if(!p)return;
+    if(p.id!==videoId()||adPlaying()||p.player!==player()){stopPreview(false);return;}
+    if(p.player.currentTime>=p.end||p.player.ended){
+      if(repeat){p.player.currentTime=p.start;p.player.play().catch(()=>stopPreview(false));}
+      else {p.player.currentTime=p.end;stopPreview();}
+    }
+  }
+  setInterval(previewTick,50);
+  for(const [prefix,field] of [['s','start'],['e','end']]){
+    for(const d of [-1,-.1,.1,1]){
+      const id=prefix+(Math.abs(d)===.1?String(d).replace('0.','.'):String(d));
+      $(id).addEventListener('click',()=>{
+        const old=parseTime($(field).value),v=player();if(!Number.isFinite(old)||!v||!Number.isFinite(v.duration))return;
+        const a=parseTime($('start').value),b=parseTime($('end').value);
+        const next=Math.max(field==='end'&&Number.isFinite(a)?a+.001:0,Math.min(field==='start'&&Number.isFinite(b)?b-.001:v.duration,old+d));
+        $(field).value=fmt(next);updateLength();stopPreview();
+      });
+    }
+  }
+  $('quality').addEventListener('change',()=>{preference=$('quality').value;GM_setValue('qualityPreference',preference);renderQualities();});
+  $('refresh').addEventListener('click',()=>{if(token||pair())refreshFormats();});
+  $('settings').addEventListener('click',async()=>{if(!token&&!pair())return;$('folderPanel').hidden=!$('folderPanel').hidden;try{await health();}catch(e){status(e.message);}});
+  async function changeFolder(pick){
+    if(!token&&!pair())return;
+    $('browse').disabled=$('saveFolder').disabled=true;
+    const typed=$('folder').value;
+    try{await health();const r=await request('POST',pick?'/pick-folder':'/settings',pick?{}:{folder:typed},pick?600000:10000);updateFolder(r.folder);status('저장 폴더 설정 완료');$('folderPanel').hidden=true;}
+    catch(e){status('폴더 설정 실패 · '+e.message);}finally{$('browse').disabled=$('saveFolder').disabled=false;}
+  }
+  $('browse').addEventListener('click',()=>changeFolder(true));
+  $('saveFolder').addEventListener('click',()=>changeFolder(false));
+  $('cancel').addEventListener('click',async()=>{if(!activeJob)return;$('cancel').disabled=true;try{await request('POST','/cancel',{id:activeJob});status('취소 중…');}catch(e){status(e.message);$('cancel').disabled=false;}});
+  $('openFolder').addEventListener('click',async()=>{try{await request('POST','/open-folder',{id:completedJob});}catch(e){status(e.message);}});
+  renderQualities();
   function videoId() {
     const url = new URL(location.href);
     const id = url.pathname === '/watch' ? url.searchParams.get('v') :
@@ -90,10 +203,10 @@
     token = key.trim(); GM_setValue('pairingToken', token);
     status('연결 키 저장됨'); return true;
   }
-  function request(method,path,data) {
+  function request(method,path,data,timeout=10000) {
     return new Promise((resolve,reject) => GM_xmlhttpRequest({
       method,url:API+path,headers:{'X-Clip-Token':token,'Content-Type':'application/json'},
-      data:data ? JSON.stringify(data):undefined,timeout:10000,
+      data:data ? JSON.stringify(data):undefined,timeout,
       onload:r=>{
         let obj; try{obj=JSON.parse(r.responseText);}catch{reject(new Error('로컬 응답을 읽을 수 없어.'));return;}
         if(r.status>=200&&r.status<300){resolve(obj);return;}
@@ -108,23 +221,24 @@
   $('toggle').addEventListener('click',()=>{
     const open=$('panel').hidden;
     $('panel').hidden=!open; $('toggle').setAttribute('aria-expanded',String(open));
+    if(open && token)refreshFormats();
     if(open && !adPlaying() && !$('end').value && player() && Number.isFinite(player().duration)){
       const t=player().currentTime;
       $('start').value=fmt(t); $('end').value=fmt(Math.min(t+10,player().duration)); updateLength();
     }
   });
-  $('pair').addEventListener('click',pair);
+  $('pair').addEventListener('click',()=>{if(pair())refreshFormats();});
   for(const field of ['start','end']){
-    $(field).addEventListener('input',updateLength);
+    $(field).addEventListener('input',()=>{updateLength();stopPreview();});
     $('mark'+(field==='start'?'Start':'End')).addEventListener('click',()=>{
       if(adPlaying()){status('광고가 끝난 후 시간을 지정해.');return;}
       const v=player();
-      if(v && Number.isFinite(v.currentTime)) {$(field).value=fmt(v.currentTime);updateLength();}
+      if(v && Number.isFinite(v.currentTime)) {$(field).value=fmt(v.currentTime);updateLength();stopPreview();}
       else status('영상의 재생 위치를 확인할 수 없어.');
     });
   }
   // Do not let keyboard shortcuts from the player process timestamp typing.
-  for(const field of ['start','end','quality']) for(const event of ['keydown','keypress','keyup'])
+  for(const field of ['start','end','quality','filename','folder']) for(const event of ['keydown','keypress','keyup'])
     $(field).addEventListener(event,e=>e.stopPropagation());
   $('save').addEventListener('click',async()=>{
     if(active)return;
@@ -136,9 +250,17 @@
     if(v && v.duration===Infinity){status('진행 중인 라이브 방송은 지원하지 않아.');return;}
     if(v && Number.isFinite(v.duration) && end>v.duration+0.001){status('종료점이 영상 길이를 넘었어.');return;}
     if(!token && !pair())return;
-    active=true;$('save').disabled=true;status('도우미 연결 중...');
+    active=true;$('save').disabled=true;$('openFolder').hidden=true;completedJob='';status('도우미 연결 중...');
+    stopPreview();
+    $('progress').hidden=false;$('progress').removeAttribute('value');
     try{
-      const {id}=await request('POST','/clip',{video,start,end,quality:$('quality').value});
+      if(!await health())throw new Error('로컬 도우미에 연결해.');
+      if(video!==videoId())throw new Error('영상이 바뀌었어. 구간을 다시 지정해.');
+      const quality=$('quality').value;
+      if(!quality)throw new Error('지원하는 화질을 선택해.');
+      const filename=$('filename').value.trim()||((title||document.title.replace(/ - YouTube$/,'' )||video)+' '+fmt(start).replaceAll(':','-')+'–'+fmt(end).replaceAll(':','-')).slice(0,160);
+      const {id}=await request('POST','/clip',{video,start,end,quality,name:filename});
+      activeJob=id;$('cancel').hidden=false;$('cancel').disabled=false;
       let retries=0;
       while(true){
         let job;
@@ -146,25 +268,32 @@
           job=await request('GET','/job?id='+encodeURIComponent(id));
           retries=0;
         } catch(e) {
-          if(++retries>3)throw new Error('상태를 확인할 수 없어. 도우미 창 및 Clips 폴더를 확인해. '+e.message);
+          if(++retries>3)throw new Error('상태를 확인할 수 없어. 도우미 창 및 저장 폴더를 확인해. '+e.message);
           status('연결 재시도 중…');
           await new Promise(r=>setTimeout(r,1500));
           continue;
         }
-        if(job.state==='done'){status('저장 완료 · '+job.filename);break;}
+        if(job.state==='done'){completedJob=id;$('openFolder').hidden=false;status('저장 완료 · '+(job.height?job.height+'p · ':'')+job.filename);$('progress').value=100;break;}
+        if(job.state==='cancelled'){status('다운로드 취소됨');break;}
+        if(Number.isFinite(job.progress))$('progress').value=job.progress;else $('progress').removeAttribute('value');
         if(job.state==='error'){throw new Error(job.message);}
-        status('처리 중 · '+job.message);
+        status((job.phase||'처리 중')+' · '+job.message);
         await new Promise(r=>setTimeout(r,1200));
       }
     }catch(e){status('실패 · '+e.message);}
-    finally{active=false;$('save').disabled=false;}
+    finally{active=false;activeJob='';$('save').disabled=false;$('cancel').hidden=true;$('progress').hidden=true;}
   });
   function sync(){
     const id=videoId();root.hidden=!id;
     root.style.display=id?'':'none';
-    if(id!==previousVideo){previousVideo=id;$('start').value='0:00.000';$('end').value='';updateLength();if(!active)status('시작점과 종료점을 지정해.');}
+    if(id!==previousVideo){stopPreview(false);previousVideo=id;formatSeq++;heights=null;title='';$('filename').value='';$('refresh').disabled=false;renderQualities();if(id&&!$('panel').hidden&&token)refreshFormats();$('start').value='0:00.000';$('end').value='';updateLength();if(!active)status('시작점과 종료점을 지정해.');}
     if(!root.isConnected && document.body)document.body.append(root);
   }
+  document.addEventListener('keydown',e=>{
+    if($('panel').hidden||!e.altKey||!e.shiftKey||e.ctrlKey||e.metaKey||e.repeat||/INPUT|TEXTAREA|SELECT/.test(e.target?.tagName||'')||e.target?.isContentEditable)return;
+    const button={KeyS:'markStart',KeyE:'markEnd',KeyP:'preview',KeyD:'save'}[e.code];
+    if(button){e.preventDefault();e.stopPropagation();$(button).click();}
+  },true);
   sync();
   document.addEventListener('yt-navigate-finish',sync);
   setInterval(sync,1200);

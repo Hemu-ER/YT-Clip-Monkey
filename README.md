@@ -6,16 +6,25 @@
 
 1. [Releases](https://github.com/Hemu-ER/YT-Clip-Monkey/releases)에서 `YT-Clip-Monkey-helper.zip`을 다운로드하고 압축 해제.
 2. Python 3.10 이상, Deno 2.3 이상 또는 Node.js 22 이상, Tampermonkey 설치.
-3. `START.bat` 실행, 로컬 페이지에서 사용자 스크립트를 설치하고 연결 키 등록.
-4. 유튜브 우측 하단의 **구간 저장** 버튼에서 원하는 시간을 선택.
+3. [Greasy Fork](https://greasyfork.org/ko/scripts/609683-yt-clip-monkey)에서 사용자 스크립트 설치.
+4. `START.bat` 실행, 로컬 페이지에서 연결 키 확인 및 유튜브 패널에서 등록.
 
-자세한 내용은 [사용 설명서](README.txt)를 참고. 실제 제공 화질과 영상 구조에 따라 다운로드가 실패할 수 있으며, DRM·비공개 등 인증이 필요한 영상은 지원하지 않는다.
+## v1.3.0
+
+- 영상별 지원 화질 조회, 선호 화질 기억 및 해당 영상에서만 하위 화질 자동 선택.
+- 저장 폴더 직접 지정 또는 Windows 폴더 선택, 파일명 수정, 중복 이름 자동 처리.
+- 시작/종료 시간 미세 조절, 구간 미리보기·반복, 전체 구간(최대 2시간).
+- 진행 상태, 취소, 저장 폴더 열기, H.264/AAC MP4 변환.
+- 패널을 연 상태에서 Alt+Shift+S / E / P / D: 시작 / 종료 / 미리보기 / 다운로드.
+
+[사용 설명서](README.txt) 참고. DRM·비공개·인증 필요 영상 및 진행 중 라이브는 미지원. 유튜브의 변경 또는 서버 제한으로 다운로드가 실패할 수 있다. 고해상도 변환에는 시간이 걸릴 수 있다.
 
 ## 배포 및 업데이트
 
 - [배포 안내](PUBLISH.md)
-- `CONFIGURE.bat`: GitHub 및 Greasy Fork 배포 채널 설정.
-- `START.bat`: 새 릴리스 확인 및 승인 후 업데이트.
+- `CONFIGURE.bat`: 배포 채널 설정.
+- `START.bat` / `UPDATE_HELPER.bat`: 릴리스 확인 및 승인 후 업데이트.
 - `UPDATE.bat`: yt-dlp 엔진 업데이트.
+- Tampermonkey는 Greasy Fork에서 업데이트. 스크립트와 도우미를 함께 갱신한다.
 
-현재 버전: **1.2.0**. 모의 사용자 스크립트·로컬 HTTP·FFmpeg 및 업데이트 테스트를 완료했으며 실제 Windows/Chrome/YouTube 조합의 검증은 남아 있다.
+Python 테스트 13개 및 모의 DOM 테스트 통과. 실제 Windows/Chrome/Tampermonkey/YouTube 환경은 검증 필요.

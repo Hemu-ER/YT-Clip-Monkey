@@ -10,3 +10,7 @@ dist/
 release-config.json
 *.pyc
 .update-recovery
+
+clip-settings.json
+clip-settings.tmp
+.ytclip-*/

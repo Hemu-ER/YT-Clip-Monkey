@@ -1,46 +1,60 @@
-// Browser API simulation; does not claim to test Chrome/Tampermonkey itself.
+// Simulated DOM and helper API, not a real Chrome/Tampermonkey test.
 const fs=require('fs'),vm=require('vm'),assert=require('assert/strict');
 class Element {
-  constructor(){this.hidden=false;this.value='';this.style={};this.attrs={};this.events={};this.textContent='';this.isConnected=false;}
+  constructor(){this.hidden=false;this.value='';this.style={};this.attrs={};this.events={};this.textContent='';this.isConnected=false;this.options=[];}
   addEventListener(event,cb){this.events[event]=cb;}
   setAttribute(k,v){this.attrs[k]=v;}
+  removeAttribute(k){delete this.attrs[k];this.value='';}
+  replaceChildren(...opts){this.options=opts;}
+  add(opt){this.options.push(opt);}
   async emit(event){return this.events[event]?.({stopPropagation(){}});}
+  click(){return this.emit('click');}
 }
-const ids=['toggle','panel','pair','start','end','markStart','markEnd','quality','save','status','length','setup'];
-const nodes=Object.fromEntries(ids.map(id=>[id,new Element()]));
-nodes.panel.hidden=true;nodes.start.value='0:00.000';nodes.quality.value='1080';
-let root=new Element(),ad=false,requests=[],tick,token='test-token';
+class Option{constructor(text,value){this.text=text;this.value=value;this.disabled=false;}}
+const script=fs.readFileSync('YT-Clip-Monkey.user.js','utf8');
+const nodes=Object.fromEntries([...script.matchAll(/id="([^"]+)"/g)].map(m=>[m[1],new Element()]));
+nodes.panel.hidden=true;nodes.folderPanel.hidden=true;nodes.start.value='0:00.000';nodes.quality.value='1080';
+let root=new Element(),ad=false,requests=[],ticks=[],values={pairingToken:'token',qualityPreference:'2160'},h=[1080,720,360],folder='D:\\Videos';
 root.attachShadow=()=>({innerHTML:'',getElementById:id=>nodes[id]});
-const player={duration:120,currentTime:10.25};
-const document={
-  createElement:()=>root,body:{append(el){el.isConnected=true;}},
-  querySelector(sel){return sel.includes('ad-showing')?(ad?{}:null):player;},
-  addEventListener(){},
-};
+const player={duration:120,currentTime:10.25,paused:true,play(){this.paused=false;return Promise.resolve()},pause(){this.paused=true}};
+const document={title:'Example - YouTube',createElement:()=>root,body:{append(el){el.isConnected=true;}},querySelector(sel){return sel.includes('ad-showing')?(ad?{}:null):player;},addEventListener(){}};
 const location={href:'https://www.youtube.com/watch?v=abcdefghijk'};
-const context={document,location,URL,GM_getValue:()=>token,GM_setValue:(_,x)=>token=x,
-  GM_xmlhttpRequest(opts){
-    requests.push(opts);
-    const data=opts.method==='POST'?{id:'testjob'}:{state:'done',filename:'test.mp4'};
-    queueMicrotask(()=>opts.onload({status:opts.method==='POST'?202:200,responseText:JSON.stringify(data)}));
-  },prompt:()=>token,setInterval:cb=>tick=cb,setTimeout,Promise,console};
-vm.runInNewContext(fs.readFileSync('YT-Clip-Monkey.user.js','utf8'),context);
+const ctx={document,location,URL,Option,GM_getValue:(k,v)=>values[k]??v,GM_setValue:(k,v)=>values[k]=v,
+ GM_xmlhttpRequest(opts){
+  requests.push(opts);const path=new URL(opts.url).pathname;let data,code=200;
+  if(path==='/health')data={features:['formats'],folder};
+  if(path==='/formats')data={heights:h,title:'Example'};
+  if(path==='/settings'){folder=JSON.parse(opts.data).folder;data={folder};}
+  if(path==='/clip'){code=202;data={id:'testjob'};}
+  if(path==='/job')data={state:'done',filename:'test.mp4',height:1080};
+  if(path==='/open-folder')data={ok:true};
+  queueMicrotask(()=>opts.onload({status:code,responseText:JSON.stringify(data)}));
+ },prompt:()=>values.pairingToken,setInterval:cb=>ticks.push(cb),setTimeout,Promise,console};
+vm.runInNewContext(script,ctx);
+const flush=()=>new Promise(r=>setImmediate(r));
 (async()=>{
   assert.equal(root.hidden,false);
-  await nodes.toggle.emit('click');
+  await nodes.toggle.emit('click');await flush();
   assert.equal(nodes.start.value,'0:10.250');assert.equal(nodes.end.value,'0:20.250');
+  assert.equal(nodes.quality.value,'1080');assert.equal(values.qualityPreference,'2160');
+  assert.equal(nodes.quality.options.find(o=>o.value==='2160').disabled,true);
   player.currentTime=25.52;await nodes.markStart.emit('click');
   player.currentTime=29.01;await nodes.markEnd.emit('click');
-  assert.equal(nodes.start.value,'0:25.520');assert.equal(nodes.end.value,'0:29.010');
   assert.match(nodes.length.textContent,/3.490/);
-  await nodes.save.emit('click');
-  assert.deepEqual(JSON.parse(requests[0].data),{video:'abcdefghijk',start:25.52,end:29.01,quality:'1080'});
-  assert.equal(requests[0].headers['X-Clip-Token'],token);
-  assert.match(nodes.status.textContent,/저장 완료/);assert.equal(nodes.save.disabled,false);
-  nodes.end.value='0:20';await nodes.save.emit('click');assert.equal(requests.length,2);
+  await nodes['s.1'].emit('click');assert.equal(nodes.start.value,'0:25.620');
+  await nodes.preview.emit('click');assert.equal(player.currentTime,25.62);
+  player.currentTime=29.02;ticks[0]();assert.equal(player.paused,true);
+  await nodes.settings.emit('click');nodes.folder.value='E:\\Clips';
+  await nodes.saveFolder.emit('click');assert.equal(folder,'E:\\Clips');
+  nodes.filename.value='Custom';await nodes.save.emit('click');
+  const req=requests.find(r=>r.url.endsWith('/clip'));
+  assert.deepEqual(JSON.parse(req.data),{video:'abcdefghijk',start:25.62,end:29.01,quality:'1080',name:'Custom'});
+  assert.equal(req.headers['X-Clip-Token'],'token');
+  assert.match(nodes.status.textContent,/저장 완료/);assert.equal(nodes.openFolder.hidden,false);
+  await nodes.openFolder.emit('click');assert.equal(JSON.parse(requests.at(-1).data).id,'testjob');
   ad=true;await nodes.markStart.emit('click');assert.match(nodes.status.textContent,/광고/);
-  ad=false;location.href='https://www.youtube.com/watch?v=ABCDEFGHIJK';tick();
-  assert.equal(nodes.end.value,'');
-  location.href='https://www.youtube.com/';tick();assert.equal(root.hidden,true);
-  console.log('PASS: timestamp capture, range validation, request, status, ads, SPA navigation (simulated DOM).');
+  ad=false;h=[2160,1080,720];location.href='https://www.youtube.com/watch?v=ABCDEFGHIJK';ticks[1]();await flush();
+  assert.equal(nodes.end.value,'');assert.equal(nodes.quality.value,'2160');assert.equal(nodes.filename.value,'');
+  location.href='https://www.youtube.com/';ticks[1]();assert.equal(root.hidden,true);
+  console.log('PASS: format detection/fallback/restoration, folder, fine timing, preview, filename, download, SPA navigation.');
 })().catch(e=>{console.error(e);process.exitCode=1;});

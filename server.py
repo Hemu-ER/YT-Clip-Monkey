@@ -1,7 +1,7 @@
 """Loopback-only YouTube clip helper. Python 3.10+."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-import html, json, os, re, secrets, shutil, subprocess, sys, threading, webbrowser
+import html, json, os, re, secrets, shutil, subprocess, sys, threading, webbrowser, tempfile, time, signal
 from urllib.parse import urlsplit, parse_qs
 
 ROOT = Path(__file__).resolve().parent
@@ -11,6 +11,105 @@ PORT = 17943
 TOKEN_PATH = ROOT / ".pairing-token"
 LOCK = threading.RLock()
 JOBS = {}
+PROCESSES = {}
+FORMATS = {}
+PICK_LOCK = threading.Lock()
+SETTINGS = ROOT / "clip-settings.json"
+QUALITIES = ("best", "4320", "2160", "1440", "1080", "720", "480", "360", "240", "144")
+def output_folder():
+    if SETTINGS.exists():
+        return Path(json.loads(SETTINGS.read_text(encoding="utf-8"))["folder"])
+    return OUT
+
+def checked_folder(value):
+    if not isinstance(value, str) or not value.strip() or len(value) > 1024 or any(ord(c)<32 for c in value):
+        raise ValueError("올바른 폴더 경로를 입력해.")
+    path = Path(value.strip())
+    if not path.is_absolute() or (os.name == "nt" and (str(path).startswith(chr(92)*2) or ":" in str(path)[2:])):
+        raise ValueError("로컬 드라이브의 절대 경로만 지원해.")
+    path = path.resolve(strict=True)
+    if os.name=="nt" and str(path).startswith(chr(92)*2): raise ValueError("로컬 폴더만 지원해.")
+    if not path.is_dir(): raise ValueError("저장 폴더가 존재하지 않아.")
+    with tempfile.NamedTemporaryFile(dir=path, prefix=".ytclip-check-"): pass
+    return path
+
+def save_folder(value):
+    path = checked_folder(value)
+    with LOCK:
+        tmp = SETTINGS.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"folder": str(path)}, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, SETTINGS)
+    return str(path)
+
+def pick_folder():
+    import tkinter as tk
+    from tkinter import filedialog
+    root = tk.Tk()
+    root.withdraw()
+    root.attributes("-topmost", True)
+    try:
+        folder = filedialog.askdirectory(initialdir=str(output_folder()), mustexist=True)
+        return save_folder(folder) if folder else str(output_folder())
+    finally:
+        root.destroy()
+
+def safe_name(value):
+    if not isinstance(value,str) or len(value)>240: raise ValueError("파일 이름이 너무 길거나 잘못됐어.")
+    value = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", value).strip(" .")
+    if value.lower().endswith(".mp4"): value=value[:-4].rstrip(" .")
+    if re.match(r"^(CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)",value,re.I): value="_"+value
+    return value[:100].rstrip(" .")
+
+def publish_file(source, out, name):
+    # Reserve without overwrite; move only a completed file on the same volume.
+    for i in range(1,10000):
+        dest=out/(name+("" if i==1 else f" ({i})")+".mp4")
+        try: fd=os.open(dest,os.O_CREAT|os.O_EXCL|os.O_WRONLY)
+        except FileExistsError: continue
+        os.close(fd)
+        try: os.replace(source,dest)
+        except BaseException:
+            dest.unlink(missing_ok=True)
+            raise
+        return dest
+    raise RuntimeError("같은 이름의 파일이 너무 많아.")
+
+def base_args():
+    js=runtime()
+    if not js: raise RuntimeError("Install Deno >= 2.3 or Node.js >= 22 and restart START.bat.")
+    return [sys.executable,"-m","yt_dlp","--ignore-config","--no-playlist",
+            "--no-js-runtimes","--js-runtimes",js,"--socket-timeout","15","--retries","1"]
+
+def video_url(video):
+    if not isinstance(video,str) or not ID.fullmatch(video): raise ValueError("Invalid video ID")
+    return f"https://www.youtube.com/watch?v={video}"
+
+def format_heights(info):
+    return sorted({f["height"] for f in info.get("formats",[]) if
+                   type(f.get("height")) is int and f["height"]>0 and
+                   f.get("vcodec") not in (None,"none") and not f.get("has_drm") and
+                   f.get("protocol") != "mhtml"},reverse=True)
+
+def probe(video):
+    url=video_url(video)
+    with LOCK:
+        cached=FORMATS.get(video)
+        if cached and time.monotonic()-cached[0]<600: return cached[1]
+    p=subprocess.run(base_args()+["--skip-download","--dump-single-json","--",url],
+                     capture_output=True,text=True,encoding="utf-8",errors="replace",timeout=40)
+    if p.returncode: raise RuntimeError(p.stderr.strip()[-450:] or "화질 정보를 확인하지 못했어.")
+    info=json.loads(p.stdout)
+    heights=format_heights(info)
+    if not heights: raise RuntimeError("다운로드 가능한 영상 화질이 없어.")
+    data={"heights":heights,"title":str(info.get("title",""))[:160]}
+    with LOCK:
+        if len(FORMATS)>=40: FORMATS.pop(next(iter(FORMATS)))
+        FORMATS[video]=(time.monotonic(),data)
+    return data
+
+def choose_height(heights, preference):
+    return max(heights) if preference=="best" else max((h for h in heights if h<=int(preference)),default=None)
+
 ID = re.compile(r"[A-Za-z0-9_-]{11}")
 HOST = f"127.0.0.1:{PORT}"
 VERSION = json.loads((ROOT / "version.json").read_text(encoding="utf-8"))["version"]
@@ -61,65 +160,93 @@ def validate(data):
     if not 0 <= start < end <= 86400 or end-start > 7200:
         raise ValueError("Range must be under 2 hours and end after start")
     quality = data.get("quality", "1080")
-    if quality not in ("1080", "720", "480"):
+    if not isinstance(quality,str) or (quality!="best" and (not re.fullmatch(r"[1-9][0-9]{0,3}",quality) or int(quality)>8640)):
         raise ValueError("Invalid resolution")
     start, end = round(start, 3), round(end, 3)
     if end <= start:
         raise ValueError("Clip is shorter than one millisecond")
     return vid, start, end, quality
 
-def command(job, video, start, end, quality):
-    # Fixed URL, argument list, no shell or user-supplied filesystem paths.
-    stamp = f"{start:.3f}-{end:.3f}"
-    template = f"%(title).100B [{video}]_{stamp}_{job}.%(ext)s"
-    args = [sys.executable, "-m", "yt_dlp", "--ignore-config", "--no-playlist",
-            "--no-mtime", "--windows-filenames", "--newline", "--no-colors",
-            "--encoding", "utf-8", "--no-quiet", "--ffmpeg-location", ffmpeg_path(),
-            "--format", f"bv*[ext=mp4][vcodec^=avc1][height<={quality}]+ba[ext=m4a]/b[ext=mp4][height<={quality}]",
-            "--merge-output-format", "mp4", "--download-sections", f"*{start:.3f}-{end:.3f}",
-            "--force-keyframes-at-cuts", "--paths", str(OUT),
-            "--output", template, "--print", "after_move:filepath", "--no-simulate",
-            "--progress", "--socket-timeout", "30", "--retries", "3"]
-    js = runtime()
-    if not js:
-        raise RuntimeError("Install Deno >= 2.3 or Node.js >= 22 and restart START.bat.")
-    args += ["--no-js-runtimes", "--js-runtimes", js]
-    return args + ["--", f"https://www.youtube.com/watch?v={video}"]
+def command(job, video, start, end, quality, stage=None):
+    stage = stage or OUT
+    cap = "" if quality == "best" else f"[height<={quality}]"
+    return base_args()+["--no-mtime","--windows-filenames","--newline","--no-colors",
+        "--encoding","utf-8","--ffmpeg-location",ffmpeg_path(),
+        "--format",f"bv{cap}+ba/b{cap}","--merge-output-format","mkv",
+        "--download-sections",f"*{start:.3f}-{end:.3f}","--force-keyframes-at-cuts",
+        "--paths",str(stage),"--output","clip.%(ext)s",
+        "--print","after_move:YTCLIP_HEIGHT=%(height)s","--progress","--no-simulate","--",video_url(video)]
 
-def worker(job, spec):
+def terminate(proc):
+    if proc.poll() is not None: return
     try:
-        args = command(job, *spec)
+        if os.name=="nt":
+            subprocess.run(["taskkill","/PID",str(proc.pid),"/T","/F"],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=8)
+        else: os.killpg(proc.pid,signal.SIGKILL)
+    except (OSError,subprocess.SubprocessError):
+        pass
+    if proc.poll() is None:
+        try: proc.kill()
+        except OSError: pass
+
+def run_job(job,args,phase,duration=None):
+    with LOCK:
+        if JOBS[job].get("cancel"): raise InterruptedError()
+        proc=subprocess.Popen(args,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,
+            text=True,encoding="utf-8",errors="replace",
+            env={**os.environ,"PYTHONIOENCODING":"utf-8"},
+            start_new_session=os.name!="nt",
+            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name=="nt" else 0)
+        PROCESSES[job]=proc
+        JOBS[job].update(state="running",phase=phase,message=phase,progress=None)
+    warning=""
+    try:
+        for line in proc.stdout:
+            line=line.strip()
+            if not line: continue
+            match=re.search(r"\[download\]\s+(\d+(?:\.\d+)?)%",line)
+            if line.startswith(("ERROR:","WARNING:")): warning=line[-450:]
+            with LOCK:
+                JOBS[job]["message"]=line[-350:]
+                if match: JOBS[job]["progress"]=min(100,float(match.group(1)))
+                if line.startswith("YTCLIP_HEIGHT=") and line.split("=",1)[1].isdigit():
+                    JOBS[job]["height"]=int(line.split("=",1)[1])
+                if duration and line.startswith("out_time_us=") and line.split("=",1)[1].isdigit():
+                    JOBS[job]["progress"]=min(99,100*int(line.split("=",1)[1])/(duration*1_000_000))
+        rc=proc.wait()
         with LOCK:
-            JOBS[job].update(state="running", message="Downloading / cutting...")
-        with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                              text=True, encoding="utf-8", errors="replace",
-                              env={**os.environ, "PYTHONIOENCODING": "utf-8"}) as proc:
-            for line in proc.stdout:
-                line = line.strip()
-                if not line: continue
-                try:
-                    print(line, flush=True)
-                except (OSError, UnicodeError):
-                    pass
-                with LOCK:
-                    j = JOBS[job]
-                    j["message"] = line[-350:]
-                    if line.startswith(("ERROR:", "WARNING:")):
-                        j["warning"] = line[-500:]
-                    if JOBS[job].get("cancel"):
-                        proc.terminate()
-                        break
-            rc = proc.wait()
-        with LOCK:
-            j = JOBS[job]
-            files = [p for p in OUT.glob(f"*_{job}.mp4") if p.is_file() and p.stat().st_size > 0]
-            if rc == 0 and files:
-                j.update(state="done", message=files[0].name, filename=files[0].name)
-            else:
-                j.update(state="error", message=j.get("warning") or f"Download failed (code {rc}). Check the helper window.")
+            if JOBS[job].get("cancel"): raise InterruptedError()
+        if rc: raise RuntimeError(warning or f"{phase} 실패 (code {rc})")
+    finally:
+        if proc.poll() is None: terminate(proc)
+        proc.wait()
+        proc.stdout.close()
+        with LOCK: PROCESSES.pop(job,None)
+
+def worker(job,spec,out=None,name=""):
+    try:
+        out=checked_folder(str(out or output_folder()))
+        video,start,end,quality=spec
+        with tempfile.TemporaryDirectory(prefix=".ytclip-",dir=out) as tmp:
+            stage=Path(tmp)
+            run_job(job,command(job,*spec,stage=stage),"다운로드 및 구간 추출")
+            files=[p for p in stage.glob("clip.*") if p.is_file() and p.suffix not in (".part",".ytdl") and p.stat().st_size]
+            if len(files)!=1: raise RuntimeError("완성된 구간 영상을 찾을 수 없어.")
+            target=stage/"finished.mp4"
+            run_job(job,[ffmpeg_path(),"-nostdin","-hide_banner","-loglevel","warning","-progress","pipe:1","-nostats","-i",str(files[0]),
+                "-map","0:v:0","-map","0:a:0?","-vf","pad=ceil(iw/2)*2:ceil(ih/2)*2",
+                "-c:v","libx264","-preset","fast","-crf","18","-pix_fmt","yuv420p",
+                "-c:a","aac","-b:a","192k","-movflags","+faststart","-y",str(target)],"MP4 호환 변환",end-start)
+            if not target.is_file() or not target.stat().st_size: raise RuntimeError("MP4 변환 실패")
+            with LOCK:
+                if JOBS[job].get("cancel"): raise InterruptedError()
+                result=publish_file(target,out,name or f"{video}_{start:.3f}-{end:.3f}")
+                JOBS[job].update(state="done",message=result.name,filename=result.name,folder=str(out),progress=100)
     except Exception as exc:
         with LOCK:
-            JOBS[job].update(state="error", message=str(exc)[:500])
+            if JOBS[job].get("cancel") or isinstance(exc,InterruptedError):
+                JOBS[job].update(state="cancelled",message="다운로드 취소됨")
+            else: JOBS[job].update(state="error",message=str(exc)[:500])
 
 class Handler(BaseHTTPRequestHandler):
     timeout = 10
@@ -168,7 +295,7 @@ class Handler(BaseHTTPRequestHandler):
 <style>body{{font:16px system-ui,sans-serif;background:#111827;color:#f8fafc;max-width:620px;margin:70px auto;padding:20px}}code{{display:block;background:#263346;padding:16px;overflow-wrap:anywhere;user-select:all}}p{{line-height:1.7}}a{{color:#93c5fd}}</style>
 <h1>YT Clip Monkey</h1><p>로컬 다운로드 도우미가 실행 중이야.</p>
 <p>{install_link}</p><p><a href="/install.user.js">로컬 사용자 스크립트 설치 (오프라인 대안)</a></p><h2>연결 키</h2><p>유튜브에서 처음 구간 저장을 누르면 아래 키를 입력해.</p><code>{html.escape(TOKEN)}</code>
-<p>저장 폴더: <code>{html.escape(str(OUT))}</code></p><p>다운로드 도중에는 실행 창을 닫지 마.</p>"""
+<p>저장 폴더: <code>{html.escape(str(output_folder()))}</code></p><p>다운로드 도중에는 실행 창을 닫지 마.</p>"""
             raw = body.encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type","text/html; charset=utf-8")
@@ -179,7 +306,7 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers(); self.wfile.write(raw); return
         if not self.authorized(): return
         if path.path == "/health":
-            self.respond(200, {"ok": True, "version":VERSION, "api_version":1}); return
+            self.respond(200, {"ok": True, "version":VERSION, "api_version":1, "folder":str(output_folder()),"features": ["settings","formats","cancel"]}); return
         if path.path == "/job":
             job = parse_qs(path.query).get("id", [""])[0]
             with LOCK:
@@ -188,15 +315,46 @@ class Handler(BaseHTTPRequestHandler):
         self.respond(404, {"error":"Unknown endpoint"})
     def do_POST(self):
         if not self.authorized(): return
-        if self.path != "/clip":
-            self.respond(404, {"error":"Unknown endpoint"}); return
         try:
-            size = int(self.headers.get("Content-Length", "0"))
-            if not 0 < size <= 4096: raise ValueError("Invalid request size")
-            if self.headers.get_content_type() != "application/json": raise ValueError("JSON required")
-            spec = validate(json.loads(self.rfile.read(size)))
-        except (ValueError, TypeError, UnicodeError, RecursionError, TimeoutError) as exc:
-            self.respond(400, {"error":str(exc)}); return
+            size=int(self.headers.get("Content-Length","0"))
+            if not 0<size<=8192: raise ValueError("Invalid request size")
+            if self.headers.get_content_type()!="application/json": raise ValueError("JSON required")
+            data=json.loads(self.rfile.read(size))
+            if not isinstance(data,dict): raise ValueError("Invalid request")
+            if self.path=="/formats":
+                self.respond(200,probe(data.get("video"))); return
+            if self.path=="/settings":
+                self.respond(200,{"folder":save_folder(data.get("folder"))}); return
+            if self.path=="/pick-folder":
+                if not PICK_LOCK.acquire(blocking=False): raise ValueError("이미 폴더 선택 창이 열려 있어.")
+                try: folder=pick_folder()
+                finally: PICK_LOCK.release()
+                self.respond(200,{"folder":folder}); return
+            if self.path=="/open-folder":
+                folder=checked_folder(str(output_folder()))
+                if data.get("id"):
+                    with LOCK:
+                        j=JOBS.get(data["id"],{})
+                        if j.get("state")!="done": raise ValueError("Job not completed")
+                        folder=checked_folder(j["folder"])
+                if os.name!="nt": raise ValueError("폴더 열기는 Windows에서 지원해.")
+                os.startfile(str(folder))
+                self.respond(200,{"ok":True}); return
+            if self.path=="/cancel":
+                with LOCK:
+                    j=JOBS.get(data.get("id"),{})
+                    if j.get("state") not in ("queued","running"): raise ValueError("진행 중인 작업이 없어.")
+                    j["cancel"]=True
+                    proc=PROCESSES.get(data["id"])
+                if proc: terminate(proc)
+                self.respond(200,{"ok":True}); return
+            if self.path!="/clip":
+                self.respond(404,{"error":"Unknown endpoint"}); return
+            spec=validate(data)
+            out=checked_folder(str(output_folder()))
+            name=safe_name(data.get("name",""))
+        except Exception as exc:
+            self.respond(400,{"error":str(exc)[:500]}); return
         with LOCK:
             if any(j["state"] in ("queued", "running") for j in JOBS.values()):
                 self.respond(409, {"error":"Another clip is being saved. Wait for it to finish."}); return
@@ -204,7 +362,7 @@ class Handler(BaseHTTPRequestHandler):
                 del JOBS[next(iter(JOBS))]
             job = secrets.token_hex(5)
             JOBS[job] = {"state":"queued", "message":"Waiting..."}
-        threading.Thread(target=worker, args=(job,spec), daemon=True).start()
+        threading.Thread(target=worker, args=(job,spec,out,name), daemon=True).start()
         self.respond(202, {"id":job})
 
 def main():
@@ -223,7 +381,7 @@ def main():
         server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
     except OSError as exc:
         print(f"Could not start on {HOST}: {exc}"); return 1
-    print(f"YT Clip Monkey running: http://{HOST}/\nOutput: {OUT}\nClose the window only after downloads finish.", flush=True)
+    print(f"YT Clip Monkey running: http://{HOST}/\nOutput: {output_folder()}\nClose the window only after downloads finish.", flush=True)
     if (first_start or "--setup" in sys.argv) and "--no-browser" not in sys.argv:
         webbrowser.open(f"http://{HOST}/")
     try:

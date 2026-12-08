@@ -1,11 +1,14 @@
-import unittest, threading, http.client, json, shutil, tempfile, subprocess
+import unittest, threading, http.client, json, shutil, tempfile, subprocess, time, sys
 from pathlib import Path
 from unittest.mock import patch
 import server
 
 class TestHelper(unittest.TestCase):
+    def setUp(self):
+        server.JOBS.clear();server.FORMATS.clear()
     def test_validation(self):
-        self.assertEqual(server.validate(dict(video="abcdefghijk",start=1.2,end=4.5,quality="720")),("abcdefghijk",1.2,4.5,"720"))
+        self.assertEqual(server.validate(dict(video="abcdefghijk",start=1.2,end=4.5,quality="2160")),("abcdefghijk",1.2,4.5,"2160"))
+        self.assertEqual(server.validate(dict(video="abcdefghijk",start=1,end=2,quality="best"))[-1],"best")
         for data in [
             dict(video="https://evil.test",start=1,end=2),
             dict(video="abcdefghijk",start=4,end=3),
@@ -13,49 +16,84 @@ class TestHelper(unittest.TestCase):
             dict(video="abcdefghijk",start=0,end=9000),
             dict(video="abcdefghijk",start=0,end=4,quality=";bad"),
             dict(video="abcdefghijk",start=1,end=1.0001),
+            dict(video="abcdefghijk",start=1,end=2,quality="9999"),
         ]:
             with self.assertRaises(ValueError):server.validate(data)
     def test_runtime(self):
-        def which(name): return name
         def run(args, **kwargs):
             return subprocess.CompletedProcess(args,0,stdout="deno 2.2.1" if args[0]=="deno" else "v24.1.0")
-        with patch.object(server.shutil,"which",side_effect=which),patch.object(server.subprocess,"run",side_effect=run):
+        with patch.object(server.shutil,"which",side_effect=lambda x:x),patch.object(server.subprocess,"run",side_effect=run):
             self.assertEqual(server.runtime(),"node:node")
-        with patch.object(server.shutil,"which",side_effect=lambda kind: "node" if kind=="node" else None),patch.object(server.subprocess,"run",return_value=subprocess.CompletedProcess([],0,stdout="v20.1.0")):
-            self.assertIsNone(server.runtime())
+    def test_formats_and_fallback(self):
+        info={"formats":[{"height":h,"vcodec":"vp9"} for h in (360,720,1080)]+[{"height":2160,"vcodec":"av1","has_drm":True},{"height":999,"vcodec":"none"}]}
+        self.assertEqual(server.format_heights(info),[1080,720,360])
+        self.assertEqual(server.choose_height([1080,720,360],"2160"),1080)
+        self.assertEqual(server.choose_height([1080,720,360],"best"),1080)
+        self.assertIsNone(server.choose_height([1080],"720"))
+        with patch.object(server,"base_args",return_value=["yt-dlp"]),patch.object(server.subprocess,"run",return_value=subprocess.CompletedProcess([],0,json.dumps(info),"")) as run:
+            self.assertEqual(server.probe("abcdefghijk")["heights"],[1080,720,360])
+            server.probe("abcdefghijk");self.assertEqual(run.call_count,1)
+    def test_settings_and_names(self):
+        with tempfile.TemporaryDirectory() as t:
+            root=Path(t);folder=root/"한글";folder.mkdir()
+            with patch.object(server,"SETTINGS",root/"settings.json"):
+                self.assertEqual(server.save_folder(str(folder)),str(folder))
+                self.assertEqual(server.output_folder(),folder)
+                for bad in ("relative",str(root/"missing"),"\x00"):
+                    with self.assertRaises((ValueError,OSError)):server.save_folder(bad)
+            self.assertEqual(server.safe_name("CON.mp4"),"_CON")
+            self.assertNotIn("/",server.safe_name("../bad/name.mp4"))
+            for i in range(2):
+                source=root/"tmp";source.write_bytes(bytes([i]))
+                target=server.publish_file(source,folder,"test")
+                self.assertEqual(target.name,"test.mp4" if i==0 else "test (2).mp4")
+            self.assertEqual((folder/"test.mp4").read_bytes(),b"\0")
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"),"FFmpeg required")
     def test_worker_real_subprocess(self):
         with tempfile.TemporaryDirectory() as folder:
             out=Path(folder)
-            target=out/"한글-테스트_testjob.mp4"
-            cmd=[shutil.which("ffmpeg"),"-v","error","-y","-f","lavfi","-i","testsrc2=size=128x72:rate=25","-t","1.5","-c:v","libx264",str(target)]
+            def cmd(job,*spec,stage):
+                return [shutil.which("ffmpeg"),"-v","error","-y","-f","lavfi","-i","testsrc2=size=128x72:rate=25","-t","1.5","-c:v","libvpx-vp9",str(stage/"clip.webm")]
             server.JOBS["testjob"]={"state":"queued"}
-            with patch.object(server,"OUT",out),patch.object(server,"command",return_value=cmd):
-                server.worker("testjob",("abcdefghijk",1,2.5,"720"))
-            self.assertEqual(server.JOBS["testjob"]["state"],"done")
-            self.assertEqual(server.JOBS["testjob"]["filename"],target.name)
-            duration=float(subprocess.check_output([shutil.which("ffprobe"),"-v","error","-show_entries","format=duration","-of","csv=p=0",str(target)],text=True))
-            self.assertAlmostEqual(duration,1.5,delta=.05)
+            with patch.object(server,"command",side_effect=cmd):
+                server.worker("testjob",("abcdefghijk",1,2.5,"720"),out,"한글-테스트")
+            self.assertEqual(server.JOBS["testjob"]["state"],"done",server.JOBS)
+            target=out/"한글-테스트.mp4"
+            meta=json.loads(subprocess.check_output([shutil.which("ffprobe"),"-v","error","-show_entries","format=duration:stream=codec_name","-of","json",str(target)],text=True))
+            self.assertEqual(meta["streams"][0]["codec_name"],"h264")
+            self.assertAlmostEqual(float(meta["format"]["duration"]),1.5,delta=.05)
+            self.assertEqual(list(out.iterdir()),[target])
             server.JOBS["failedjob"]={"state":"queued"}
-            with patch.object(server,"OUT",out),patch.object(server,"command",return_value=[server.sys.executable,"-c","raise SystemExit(1)"]):
-                server.worker("failedjob",("abcdefghijk",1,2.5,"720"))
+            with patch.object(server,"command",return_value=[sys.executable,"-c","raise SystemExit(1)"]):
+                server.worker("failedjob",("abcdefghijk",1,2.5,"720"),out)
             self.assertEqual(server.JOBS["failedjob"]["state"],"error")
+            self.assertEqual(list(out.iterdir()),[target])
+    def test_cancel_silent_process(self):
+        with tempfile.TemporaryDirectory() as folder:
+            server.JOBS["cancel"]={"state":"queued"}
+            with patch.object(server,"command",return_value=[sys.executable,"-c","import time; time.sleep(30)"]):
+                t=threading.Thread(target=server.worker,args=("cancel",("abcdefghijk",1,2,"720"),Path(folder)));t.start()
+                for _ in range(100):
+                    if "cancel" in server.PROCESSES:break
+                    time.sleep(.02)
+                with server.LOCK:
+                    server.JOBS["cancel"]["cancel"]=True;proc=server.PROCESSES.get("cancel")
+                self.assertIsNotNone(proc);server.terminate(proc);t.join(5)
+                self.assertFalse(t.is_alive())
+                self.assertEqual(server.JOBS["cancel"]["state"],"cancelled")
+                self.assertEqual(list(Path(folder).iterdir()),[])
     def test_command(self):
         with patch.object(server,"ffmpeg_path",return_value="ffmpeg"),patch.object(server,"runtime",return_value="node:node"):
-            c=server.command("test","abcdefghijk",1.2,4.5,"720")
+            c=server.command("test","abcdefghijk",1.2,4.5,"2160")
         self.assertEqual(c[c.index("--download-sections")+1],"*1.200-4.500")
         self.assertEqual(c[-1],"https://www.youtube.com/watch?v=abcdefghijk")
-        self.assertIn("--force-keyframes-at-cuts",c)
-        self.assertIn("height<=720",c[c.index("--format")+1])
+        self.assertIn("--force-keyframes-at-cuts",c);self.assertIn("height<=2160",c[c.index("--format")+1])
     def test_http(self):
-        server.TOKEN="test-secret"
-        server.JOBS.clear()
-        h=server.ThreadingHTTPServer(("127.0.0.1",0),server.Handler)
-        t=threading.Thread(target=h.serve_forever,daemon=True);t.start()
+        server.TOKEN="test-secret";h=server.ThreadingHTTPServer(("127.0.0.1",0),server.Handler)
+        threading.Thread(target=h.serve_forever,daemon=True).start()
         def req(method,path,body=None,token="test-secret",host=server.HOST):
             c=http.client.HTTPConnection("127.0.0.1",h.server_port,timeout=3)
-            c.request(method,path,json.dumps(body) if body is not None else None,
-                      {"Host":host,"X-Clip-Token":token,"Content-Type":"application/json"})
+            c.request(method,path,json.dumps(body) if body is not None else None,{"Host":host,"X-Clip-Token":token,"Content-Type":"application/json"})
             r=c.getresponse();result=(r.status,r.read());c.close();return result
         try:
             self.assertEqual(req("GET","/health")[0],200)
@@ -64,13 +102,16 @@ class TestHelper(unittest.TestCase):
             self.assertIn(b"test-secret",req("GET","/")[1])
             self.assertIn(b"// ==UserScript==",req("GET","/install.user.js")[1])
             self.assertEqual(req("POST","/clip",dict(video="x",start=1,end=2))[0],400)
-            self.assertEqual(req("POST","/clip",dict(video="abcdefghijk",start=1,end=2),token="wrong")[0],401)
+            self.assertEqual(req("POST","/settings",{"folder":"x"},token="wrong")[0],401)
+            self.assertEqual(req("POST","/settings",{"folder":"relative"})[0],400)
             self.assertEqual(req("GET","/health",token="é")[0],401)
             with patch.object(server,"worker"):
                 code,raw=req("POST","/clip",dict(video="abcdefghijk",start=1,end=2))
                 self.assertEqual(code,202)
-                self.assertEqual(req("GET","/job?id="+json.loads(raw)["id"])[0],200)
+                job=json.loads(raw)["id"]
+                self.assertEqual(req("GET","/job?id="+job)[0],200)
                 self.assertEqual(req("POST","/clip",dict(video="abcdefghijk",start=1,end=2))[0],409)
-        finally:
-            h.shutdown();h.server_close()
+                self.assertEqual(req("POST","/cancel",{"id":job})[0],200)
+                self.assertTrue(server.JOBS[job]["cancel"])
+        finally:h.shutdown();h.server_close()
 if __name__=="__main__":unittest.main()

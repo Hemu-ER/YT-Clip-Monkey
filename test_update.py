@@ -8,7 +8,7 @@ class Tests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             path=b.build(output=Path(t)/u.ASSET,repo="sample/repo")
             data=path.read_bytes()
-            rel={"tag":"v1.2.0","size":len(data),"digest":hashlib.sha256(data).hexdigest()}
+            rel={"tag":"v1.3.0","size":len(data),"digest":hashlib.sha256(data).hexdigest()}
             files=u.check_archive(data,rel)
             self.assertEqual(set(files),set(u.CORE))
             with self.assertRaises(ValueError):u.check_archive(data+b"x",rel)
@@ -16,7 +16,7 @@ class Tests(unittest.TestCase):
             sink=io.BytesIO()
             with zipfile.ZipFile(sink,"w") as z:z.writestr("../evil.py","evil")
             bad=sink.getvalue()
-            with self.assertRaises(ValueError):u.check_archive(bad,{"tag":"v1.2.0","size":len(bad),"digest":hashlib.sha256(bad).hexdigest()})
+            with self.assertRaises(ValueError):u.check_archive(bad,{"tag":"v1.3.0","size":len(bad),"digest":hashlib.sha256(bad).hexdigest()})
     def test_github_metadata(self):
         meta={"tag_name":"v1.2.1","draft":False,"prerelease":False,"assets":[{"name":u.ASSET,"state":"uploaded","size":123,"digest":"sha256:"+"a"*64,"browser_download_url":f"https://github.com/sample/repo/releases/download/v1.2.1/{u.ASSET}"}]}
         with patch.object(u,"fetch",return_value=json.dumps(meta).encode()):
