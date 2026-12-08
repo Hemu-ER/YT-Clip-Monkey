@@ -4,17 +4,22 @@ from pathlib import Path
 import html, json, os, re, secrets, shutil, subprocess, sys, threading, webbrowser, tempfile, time, signal
 from urllib.parse import urlsplit, parse_qs
 
-ROOT = Path(__file__).resolve().parent
-OUT = ROOT / "Clips"
+PORTABLE = getattr(sys, "frozen", False)
+ROOT = Path(sys.executable).resolve().parent if PORTABLE else Path(__file__).resolve().parent
+ASSETS = Path(sys._MEIPASS) if PORTABLE else ROOT
+DATA = ROOT / "data" if PORTABLE else ROOT
+DATA.mkdir(exist_ok=True)
+OUT = DATA / "Clips"
 OUT.mkdir(exist_ok=True)
 PORT = 17943
-TOKEN_PATH = ROOT / ".pairing-token"
+TOKEN_PATH = DATA / ".pairing-token"
 LOCK = threading.RLock()
 JOBS = {}
+SHUTTING_DOWN = False
 PROCESSES = {}
 FORMATS = {}
 PICK_LOCK = threading.Lock()
-SETTINGS = ROOT / "clip-settings.json"
+SETTINGS = DATA / "clip-settings.json"
 QUALITIES = ("best", "4320", "2160", "1440", "1080", "720", "480", "360", "240", "144")
 def output_folder():
     if SETTINGS.exists():
@@ -74,10 +79,15 @@ def publish_file(source, out, name):
         return dest
     raise RuntimeError("같은 이름의 파일이 너무 많아.")
 
+def console_flags():
+    return subprocess.CREATE_NO_WINDOW if PORTABLE and os.name == "nt" else 0
+
 def base_args():
     js=runtime()
     if not js: raise RuntimeError("Install Deno >= 2.3 or Node.js >= 22 and restart START.bat.")
-    return [sys.executable,"-m","yt_dlp","--ignore-config","--no-playlist",
+    engine = [str(ROOT / "bin" / "yt-dlp.exe")] if PORTABLE else [sys.executable,"-m","yt_dlp"]
+    if PORTABLE and not Path(engine[0]).is_file(): raise RuntimeError("Missing bundled yt-dlp.exe.")
+    return engine+["--ignore-config","--no-playlist",
             "--no-js-runtimes","--js-runtimes",js,"--socket-timeout","15","--retries","1"]
 
 def video_url(video):
@@ -96,7 +106,7 @@ def probe(video):
         cached=FORMATS.get(video)
         if cached and time.monotonic()-cached[0]<600: return cached[1]
     p=subprocess.run(base_args()+["--skip-download","--dump-single-json","--",url],
-                     capture_output=True,text=True,encoding="utf-8",errors="replace",timeout=40)
+                     capture_output=True,text=True,encoding="utf-8",errors="replace",timeout=40,creationflags=console_flags())
     if p.returncode: raise RuntimeError(p.stderr.strip()[-450:] or "화질 정보를 확인하지 못했어.")
     info=json.loads(p.stdout)
     heights=format_heights(info)
@@ -112,7 +122,7 @@ def choose_height(heights, preference):
 
 ID = re.compile(r"[A-Za-z0-9_-]{11}")
 HOST = f"127.0.0.1:{PORT}"
-VERSION = json.loads((ROOT / "version.json").read_text(encoding="utf-8"))["version"]
+VERSION = json.loads((ASSETS / ("portable-version.json" if PORTABLE else "version.json")).read_text(encoding="utf-8"))["version"]
 
 def get_token():
     if not TOKEN_PATH.exists():
@@ -120,6 +130,10 @@ def get_token():
     return TOKEN_PATH.read_text(encoding="ascii").strip()
 
 def ffmpeg_path():
+    if PORTABLE:
+        path=ROOT / "bin" / "ffmpeg.exe"
+        if not path.is_file() or not (path.parent / "ffprobe.exe").is_file(): raise RuntimeError("Missing bundled FFmpeg/FFprobe.")
+        return str(path)
     native = shutil.which("ffmpeg")
     if native:
         return native
@@ -135,12 +149,12 @@ def ffmpeg_path():
 
 def runtime():
     for kind, minimum in (("deno", (2, 3)), ("node", (22, 0))):
-        path = shutil.which(kind)
+        path = str(ROOT / "bin" / "deno.exe") if PORTABLE and kind=="deno" and (ROOT / "bin" / "deno.exe").is_file() else (None if PORTABLE else shutil.which(kind))
         if not path:
             continue
         try:
             result = subprocess.run([path, "--version"], capture_output=True, text=True,
-                                    timeout=5, check=True)
+                                    timeout=5, check=True, creationflags=console_flags())
             prefix = r"deno " if kind == "deno" else r"v"
             match = re.match(prefix + r"(\d+)\.(\d+)\.\d+", result.stdout.strip())
             if match and tuple(map(int, match.groups())) >= minimum:
@@ -181,7 +195,7 @@ def terminate(proc):
     if proc.poll() is not None: return
     try:
         if os.name=="nt":
-            subprocess.run(["taskkill","/PID",str(proc.pid),"/T","/F"],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=8)
+            subprocess.run(["taskkill","/PID",str(proc.pid),"/T","/F"],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=8,creationflags=console_flags())
         else: os.killpg(proc.pid,signal.SIGKILL)
     except (OSError,subprocess.SubprocessError):
         pass
@@ -196,7 +210,7 @@ def run_job(job,args,phase,duration=None):
             text=True,encoding="utf-8",errors="replace",
             env={**os.environ,"PYTHONIOENCODING":"utf-8"},
             start_new_session=os.name!="nt",
-            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name=="nt" else 0)
+            creationflags=(subprocess.CREATE_NEW_PROCESS_GROUP | console_flags()) if os.name=="nt" else 0)
         PROCESSES[job]=proc
         JOBS[job].update(state="running",phase=phase,message=phase,progress=None)
     warning=""
@@ -275,7 +289,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self.host_ok(): return
         path = urlsplit(self.path)
         if path.path == "/install.user.js":
-            raw = (ROOT / "YT-Clip-Monkey.user.js").read_bytes()
+            raw = (ASSETS / "YT-Clip-Monkey.user.js").read_bytes()
             self.send_response(200)
             self.send_header("Content-Type", "text/javascript; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
@@ -286,7 +300,7 @@ class Handler(BaseHTTPRequestHandler):
             # No cross-origin permission; token stays on the local-only setup page.
             try:
                 from update_helper import config, valid_greasyfork
-                url = config(ROOT).get("greasyfork_url", "")
+                url = "https://greasyfork.org/ko/scripts/609683-yt-clip-monkey" if PORTABLE else config(ROOT).get("greasyfork_url", "")
                 install_link = (f'<a href="{html.escape(url, quote=True)}">Greasy Fork에서 스크립트 설치·업데이트</a>'
                                 if valid_greasyfork(url) else "")
             except Exception:
@@ -295,7 +309,7 @@ class Handler(BaseHTTPRequestHandler):
 <style>body{{font:16px system-ui,sans-serif;background:#111827;color:#f8fafc;max-width:620px;margin:70px auto;padding:20px}}code{{display:block;background:#263346;padding:16px;overflow-wrap:anywhere;user-select:all}}p{{line-height:1.7}}a{{color:#93c5fd}}</style>
 <h1>YT Clip Monkey</h1><p>로컬 다운로드 도우미가 실행 중이야.</p>
 <p>{install_link}</p><p><a href="/install.user.js">로컬 사용자 스크립트 설치 (오프라인 대안)</a></p><h2>연결 키</h2><p>유튜브에서 처음 구간 저장을 누르면 아래 키를 입력해.</p><code>{html.escape(TOKEN)}</code>
-<p>저장 폴더: <code>{html.escape(str(output_folder()))}</code></p><p>다운로드 도중에는 실행 창을 닫지 마.</p>"""
+<p>저장 폴더: <code>{html.escape(str(output_folder()))}</code></p><p>{("시스템 트레이에서 실행 중 · 다운로드 도중 종료하지 마." if PORTABLE else "다운로드 도중에는 실행 창을 닫지 마.")}</p>"""
             raw = body.encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type","text/html; charset=utf-8")
@@ -356,6 +370,8 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as exc:
             self.respond(400,{"error":str(exc)[:500]}); return
         with LOCK:
+            if SHUTTING_DOWN:
+                self.respond(503, {"error":"Helper is shutting down."}); return
             if any(j["state"] in ("queued", "running") for j in JOBS.values()):
                 self.respond(409, {"error":"Another clip is being saved. Wait for it to finish."}); return
             while len(JOBS) >= 50:

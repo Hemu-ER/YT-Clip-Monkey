@@ -1,0 +1,167 @@
+"""Windows portable tray application, built by portable_build.py."""
+import json
+import logging
+from logging.handlers import RotatingFileHandler
+import os
+from pathlib import Path
+import subprocess
+import sys
+import threading
+import urllib.request
+import webbrowser
+
+import server
+
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+RUN_VALUE = "YT Clip Monkey"
+SETUP = f"http://{server.HOST}/"
+RELEASES = "https://github.com/Hemu-ER/YT-Clip-Monkey/releases"
+
+def startup_command(executable=None):
+    return f'"{executable or sys.executable}" --background'
+
+def startup_enabled():
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as key:
+            value, kind = winreg.QueryValueEx(key, RUN_VALUE)
+            return kind == winreg.REG_SZ and value == startup_command()
+    except FileNotFoundError:
+        return False
+
+def set_startup(enabled):
+    import winreg
+    with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE | winreg.KEY_QUERY_VALUE) as key:
+        if enabled:
+            winreg.SetValueEx(key, RUN_VALUE, 0, winreg.REG_SZ, startup_command())
+        else:
+            # Do not remove an unrelated or another installation's registration.
+            try:
+                value, _ = winreg.QueryValueEx(key, RUN_VALUE)
+                if value == startup_command():
+                    winreg.DeleteValue(key, RUN_VALUE)
+            except FileNotFoundError:
+                pass
+
+def same_helper():
+    if not server.TOKEN_PATH.is_file():
+        return False
+    req = urllib.request.Request(SETUP+'health', headers={'X-Clip-Token':server.TOKEN_PATH.read_text(encoding='ascii').strip()})
+    try:
+        with urllib.request.urlopen(req, timeout=2) as r:
+            h=json.load(r)
+            return h.get('ok') is True and h.get('api_version')==1
+    except (OSError, ValueError):
+        return False
+
+def create_server():
+    # Bind before creating/loading the key; only one helper can own this port.
+    httpd=server.ThreadingHTTPServer(('127.0.0.1',server.PORT),server.Handler)
+    try:
+        server.TOKEN=server.get_token()
+        if not server.runtime():
+            raise RuntimeError('Bundled Deno missing or unsupported.')
+        server.ffmpeg_path()
+        if not (server.ROOT/'bin'/'yt-dlp.exe').is_file():
+            raise RuntimeError('Bundled yt-dlp.exe missing.')
+    except BaseException:
+        httpd.server_close()
+        raise
+    return httpd
+
+def notify_error(message):
+    import ctypes
+    ctypes.windll.user32.MessageBoxW(None, str(message), 'YT Clip Monkey', 0x10)
+
+def make_icon():
+    from PIL import Image, ImageDraw
+    im=Image.new("RGBA",(64,64),(0,0,0,0))
+    d=ImageDraw.Draw(im)
+    d.rounded_rectangle((4,4,59,59),radius=13,fill="#d92937")
+    d.polygon([(25,16),(25,48),(49,32)],fill="white")
+    return im
+
+def configure_logging():
+    log=server.DATA/'helper.log'
+    handler=RotatingFileHandler(log,maxBytes=512_000,backupCount=2,encoding='utf-8')
+    logging.basicConfig(level=logging.INFO,handlers=[handler],format='%(asctime)s %(levelname)s %(message)s')
+
+def smoke():
+    # Windows CI: no GUI, no YouTube calls, test bundled engine and loopback API.
+    from PIL import Image
+    import pystray, tkinter
+    assert make_icon().size == (64,64)
+    for args in ([str(server.ROOT/'bin'/'yt-dlp.exe'),'--version'],
+                 [server.ffmpeg_path(),'-version']):
+        subprocess.run(args,check=True,timeout=30,stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL,creationflags=server.console_flags())
+    httpd=create_server()
+    t=threading.Thread(target=httpd.serve_forever,daemon=True);t.start()
+    try:
+        if not same_helper(): raise RuntimeError('Loopback authentication failed')
+        (server.DATA/'smoke.ok').write_text('PASS',encoding='ascii')
+    finally:
+        httpd.shutdown();httpd.server_close();t.join(3)
+    return 0
+
+def main():
+    configure_logging()
+    if '--smoke-test' in sys.argv:
+        try: return smoke()
+        except Exception:
+            logging.exception('Portable smoke test failed')
+            return 1
+    background='--background' in sys.argv
+    try:
+        if same_helper():
+            if not background: webbrowser.open(SETUP)
+            return 0
+        httpd=create_server()
+    except Exception as e:
+        logging.exception('Startup failed')
+        if not background: notify_error(f'실행 실패: {e}\n다른 도우미가 실행 중인지 확인하고 data/helper.log를 확인해.')
+        return 1
+    import pystray
+    thread=threading.Thread(target=httpd.serve_forever,daemon=True);thread.start()
+    stopped=False
+
+    def open_setup(icon,item): webbrowser.open(SETUP)
+    def open_folder(icon,item):
+        try: os.startfile(str(server.output_folder()))
+        except OSError as e: notify_error(e)
+    def release_page(icon,item): webbrowser.open(RELEASES)
+    def toggle_startup(icon,item):
+        try:
+            set_startup(not startup_enabled());icon.update_menu()
+        except OSError as e:
+            notify_error(f'자동 실행 설정 실패: {e}')
+    def exit_helper(icon,item):
+        nonlocal stopped
+        with server.LOCK:
+            if any(j.get('state') in ('queued','running') for j in server.JOBS.values()):
+                notify_error('다운로드 진행 중이야. 완료하거나 취소한 다음 종료해.')
+                return
+            server.SHUTTING_DOWN=True
+            stopped=True
+        icon.stop()
+
+    menu=pystray.Menu(
+        pystray.MenuItem('연결 설정 열기',open_setup,default=True),
+        pystray.MenuItem('저장 폴더 열기',open_folder),
+        pystray.MenuItem('Windows 로그인 시 자동 실행',toggle_startup,checked=lambda item:startup_enabled()),
+        pystray.MenuItem('새 버전 확인',release_page),
+        pystray.Menu.SEPARATOR,
+        pystray.MenuItem('종료',exit_helper))
+    icon=pystray.Icon('YTClipMonkey',make_icon(),f'YT Clip Monkey v{server.VERSION}',menu)
+    logging.info('Portable helper started on loopback.')
+    if not background: webbrowser.open(SETUP)
+    try: icon.run()
+    except Exception:
+        logging.exception('Tray failed')
+        if not background: notify_error('트레이 오류. data/helper.log를 확인해.')
+        return 1
+    finally:
+        httpd.shutdown();httpd.server_close();thread.join(3)
+    return 0
+
+if __name__=='__main__': raise SystemExit(main())
