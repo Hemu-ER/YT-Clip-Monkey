@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YT Clip Monkey
 // @namespace    local.yt-clip-monkey
-// @version      1.3.1
+// @version      1.3.2
 // @description  Save a selected YouTube clip using a local helper. Requires YT Clip Monkey Helper.
 // @description:ko 유튜브에서 시작점과 종료점을 지정해 로컬 도우미로 MP4를 저장합니다.
 // @match        https://www.youtube.com/*
@@ -39,6 +39,7 @@
       button:hover{background:#494949}button:disabled{opacity:.45;cursor:not-allowed}
       #toggle{display:block;margin-left:auto;background:#e6e6e6;color:#171717;font-weight:700;border:0;box-shadow:0 3px 18px #0005}
       #panel{max-height:calc(100vh - 85px);overflow:auto;width:min(360px,calc(100vw - 36px));background:#191919;border:1px solid #444;border-radius:12px;padding:14px;margin-bottom:8px;box-shadow:0 6px 24px #0008}
+      :host([data-job-visible="true"]) #panel{max-height: max(100px,calc(100vh - 250px))}
       [hidden]{display:none!important}h3{margin:0 0 12px;font-size:16px;display:flex;align-items:center;justify-content:space-between}
       label{display:block;font-size:12px;color:#bdbdbd;margin:10px 0 5px}
       input,select{background:#292929;border:1px solid #555;color:#fff;border-radius:7px;padding:8px;width:100%;min-width:0}
@@ -49,7 +50,15 @@
       .link{color:#aaa;background:none;border:0;font-size:12px;padding:4px}
       .fine{display:flex;gap:4px;margin-top:4px}.fine button{flex:1;padding:4px;font-size:12px}
       #folderText{font-size:12px;overflow-wrap:anywhere;color:#aaa}
-      #progress{width:100%;margin-top:8px;accent-color:#dc2626}
+      #progress{width:100%;margin-top:8px;accent-color:#dc2626;height:8px}
+      #jobCard{width:min(360px,calc(100vw - 36px));background:#191919;border:1px solid #444;border-radius:10px;margin-bottom:8px;padding:11px 13px;box-shadow:0 4px 18px #0006}
+      #jobStage{font-size:13px;font-weight:700;flex:1;min-width:0}
+      #jobTime,#jobDetail{font-size:12px;color:#c4c4c4;overflow-wrap:anywhere;line-height:1.5}
+      #jobDetail{margin-top:5px}
+      #jobCard[data-state="done"] #jobStage{color:#86efac}
+      #jobCard[data-state="error"] #jobStage{color:#fca5a5}
+      #jobCard .actions button{padding:6px;font-size:12px}
+      #jobDismiss{font-size:16px;padding:0 4px}
       .muted{font-size:12px;color:#aaa;margin:5px 0}.actions{display:flex;gap:6px;margin-top:8px}.actions button{flex:1}
       a{color:#ddd}button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid #9bd}
     `),
@@ -118,14 +127,22 @@
         )
       ),
       el("button", {"id": "save", "type": "button"}, "구간 다운로드"),
-      el("progress", {"id": "progress", "max": "100", "hidden": ""}),
-      el("div", {"class": "actions"},
-        el("button", {"id": "cancel", "hidden": ""}, "다운로드 취소"),
-        el("button", {"id": "openFolder", "hidden": ""}, "저장 폴더 열기")
-      ),
       el("div", {"id": "connection", "class": "muted"}, "도우미 연결 미확인"),
       el("div", {"id": "status", "role": "status", "aria-live": "polite"}, "시작점과 종료점을 지정해."),
       el("a", {"id": "setup", "href": API + "/", "target": "_blank", "rel": "noopener noreferrer", "style": "font-size:12px"}, "로컬 도우미 연결 페이지")
+    ),
+    el("section", {"id": "jobCard", "hidden": "", "aria-label": "다운로드 현황"},
+      el("div", {"class": "row"},
+        el("span", {"id": "jobStage", "role": "status", "aria-live": "polite"}, "다운로드 준비"),
+        el("span", {"id": "jobTime"}),
+        el("button", {"id": "jobDismiss", "class": "link", "aria-label": "다운로드 현황 닫기", "hidden": ""}, "×")
+      ),
+      el("progress", {"id": "progress", "max": "100", "aria-label": "현재 단계 진행률"}),
+      el("div", {"id": "jobDetail"}),
+      el("div", {"class": "actions"},
+        el("button", {"id": "cancel", "hidden": ""}, "다운로드 취소"),
+        el("button", {"id": "openFolder", "hidden": ""}, "저장 폴더 열기")
+      )
     ),
     el("button", {"id": "toggle", "type": "button", "aria-expanded": "false"}, "✂ 구간 저장")
   );
@@ -134,6 +151,27 @@
   let token = GM_getValue('pairingToken', '');
   let active = false, previousVideo = '', activeJob = '', completedJob = '', heights = null, preference = GM_getValue('qualityPreference','1080'), formatSeq = 0, helperReady = false;
   let previewState = null, repeat = false, title = '';
+  let jobStarted = 0;
+  function elapsed(){
+    const seconds=Math.max(0,Math.floor((Date.now()-jobStarted)/1000));
+    const hours=Math.floor(seconds/3600),minutes=Math.floor(seconds/60)%60;
+    return (hours?hours+':':'')+String(minutes).padStart(2,'0')+':'+String(seconds%60).padStart(2,'0');
+  }
+  function showJob(stage, detail='', percent=null, state='running'){
+    $('jobCard').hidden=false;root.setAttribute('data-job-visible','true');
+    $('jobCard').setAttribute('data-state',state);
+    const numeric=Number.isFinite(percent);
+    const value=numeric?Math.max(0,Math.min(100,percent)):null;
+    $('jobStage').textContent=stage+(numeric?' · '+Math.floor(value)+'%':'');
+    $('jobDetail').textContent=detail;
+    $('jobTime').textContent=elapsed();
+    $('progress').hidden=['error','cancelled','unknown'].includes(state);
+    if(numeric)$('progress').value=value;else $('progress').removeAttribute('value');
+    $('jobDismiss').hidden=state==='running';
+  }
+  $('jobDismiss').addEventListener('click',()=>{if(!active){$('jobCard').hidden=true;root.setAttribute('data-job-visible','false');sync();}});
+  setInterval(()=>{if(active)$('jobTime').textContent=elapsed();},1000);
+
   const defaultHeights = [4320,2160,1440,1080,720,480,360,240,144];
   function renderQualities(){
     const available = heights || defaultHeights;
@@ -231,8 +269,8 @@
   }
   $('browse').addEventListener('click',()=>changeFolder(true));
   $('saveFolder').addEventListener('click',()=>changeFolder(false));
-  $('cancel').addEventListener('click',async()=>{if(!activeJob)return;$('cancel').disabled=true;try{await request('POST','/cancel',{id:activeJob});status('취소 중…');}catch(e){status(e.message);$('cancel').disabled=false;}});
-  $('openFolder').addEventListener('click',async()=>{try{await request('POST','/open-folder',{id:completedJob});}catch(e){status(e.message);}});
+  $('cancel').addEventListener('click',async()=>{if(!activeJob)return;const id=activeJob;$('cancel').disabled=true;try{await request('POST','/cancel',{id});if(activeJob===id){status('취소 중…');showJob('취소 중…','도우미 응답 대기');}}catch(e){if(activeJob===id){status(e.message);$('jobDetail').textContent=e.message;$('cancel').disabled=false;}}});
+  $('openFolder').addEventListener('click',async()=>{try{await request('POST','/open-folder',{id:completedJob});}catch(e){status(e.message);$('jobDetail').textContent=e.message;}});
   renderQualities();
   function videoId() {
     const url = new URL(location.href);
@@ -318,7 +356,7 @@
     if(!token && !pair())return;
     active=true;$('save').disabled=true;$('openFolder').hidden=true;completedJob='';status('도우미 연결 중...');
     stopPreview();
-    $('progress').hidden=false;$('progress').removeAttribute('value');
+    jobStarted=Date.now();showJob('다운로드 준비','도우미 연결 중…');
     try{
       if(!await health())throw new Error('로컬 도우미에 연결해.');
       if(video!==videoId())throw new Error('영상이 바뀌었어. 구간을 다시 지정해.');
@@ -326,7 +364,7 @@
       if(!quality)throw new Error('지원하는 화질을 선택해.');
       const filename=$('filename').value.trim()||((title||document.title.replace(/ - YouTube$/,'' )||video)+' '+fmt(start).replaceAll(':','-')+'–'+fmt(end).replaceAll(':','-')).slice(0,160);
       const {id}=await request('POST','/clip',{video,start,end,quality,name:filename});
-      activeJob=id;$('cancel').hidden=false;$('cancel').disabled=false;
+      activeJob=id;$('cancel').hidden=false;$('cancel').disabled=false;showJob('작업 시작','다운로드 준비 중…');
       let retries=0;
       while(true){
         let job;
@@ -335,23 +373,33 @@
           retries=0;
         } catch(e) {
           if(++retries>3)throw new Error('상태를 확인할 수 없어. 도우미 창 및 저장 폴더를 확인해. '+e.message);
-          status('연결 재시도 중…');
+          status('연결 재시도 중…');showJob('연결 재시도 중…','작업은 도우미에서 계속될 수 있어.');
           await new Promise(r=>setTimeout(r,1500));
           continue;
         }
-        if(job.state==='done'){completedJob=id;$('openFolder').hidden=false;status('저장 완료 · '+(job.height?job.height+'p · ':'')+job.filename);$('progress').value=100;break;}
-        if(job.state==='cancelled'){status('다운로드 취소됨');break;}
-        if(Number.isFinite(job.progress))$('progress').value=job.progress;else $('progress').removeAttribute('value');
-        if(job.state==='error'){throw new Error(job.message);}
-        status((job.phase||'처리 중')+' · '+job.message);
+        if(job.state==='done'){completedJob=id;$('openFolder').hidden=false;const detail=(job.height?job.height+'p · ':'')+job.filename;status('저장 완료 · '+detail);showJob('저장 완료',detail,100,'done');break;}
+        if(job.state==='cancelled'){status('다운로드 취소됨');showJob('다운로드 취소됨','',null,'cancelled');break;}
+        if(job.state==='error'){status('실패 · '+job.message);showJob('다운로드 실패',job.message||'알 수 없는 오류',null,'error');break;}
+        const phase=job.state==='queued'?'작업 대기':(job.phase||'처리 중');
+        // Progress is per phase, not whole-job progress. yt-dlp/FFmpeg may not report it.
+        const progress=Number.isFinite(job.progress)?job.progress:null;
+        const message=String(job.message||'');
+        const speed=message.match(/\bat\s+(\S+\/s)/i)?.[1];
+        const eta=message.match(/\bETA\s+([\d:]+)/i)?.[1];
+        const detail=phase==='MP4 호환 변환'?'영상 변환 중 · 현재 단계 기준':
+          [speed?'속도 '+speed:'',eta?'단계 예상 시간 '+eta:''].filter(Boolean).join(' · ')||
+          (progress===null?'진행률 미제공 · 처리 중':'현재 다운로드 단계 기준');
+        showJob(phase,detail,progress);
+        status(phase+' · '+message);
         await new Promise(r=>setTimeout(r,1200));
       }
-    }catch(e){status('실패 · '+e.message);}
-    finally{active=false;activeJob='';$('save').disabled=false;$('cancel').hidden=true;$('progress').hidden=true;}
+    }catch(e){status('상태 · '+e.message);showJob(activeJob?'상태 확인 중단':'다운로드 실패',e.message,null,activeJob?'unknown':'error');}
+    finally{active=false;activeJob='';$('save').disabled=false;$('cancel').hidden=true;}
   });
   function sync(){
-    const id=videoId();root.hidden=!id;
-    root.style.display=id?'':'none';
+    const id=videoId(), visible=!!id||!$('jobCard').hidden;root.hidden=!visible;
+    root.style.display=visible?'':'none';
+    $('toggle').hidden=!id;if(!id)$('panel').hidden=true;
     if(id!==previousVideo){stopPreview(false);previousVideo=id;formatSeq++;heights=null;title='';$('filename').value='';$('refresh').disabled=false;renderQualities();if(id&&!$('panel').hidden&&token)refreshFormats();$('start').value='0:00.000';$('end').value='';updateLength();if(!active)status('시작점과 종료점을 지정해.');}
     if(!root.isConnected && document.body)document.body.append(root);
   }
