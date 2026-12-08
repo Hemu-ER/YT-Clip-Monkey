@@ -37,8 +37,8 @@ class TestHelper(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             root=Path(t);folder=root/"한글";folder.mkdir()
             with patch.object(server,"SETTINGS",root/"settings.json"):
-                self.assertEqual(server.save_folder(str(folder)),str(folder))
-                self.assertEqual(server.output_folder(),folder)
+                self.assertEqual(server.save_folder(str(folder)),str(folder.resolve()))
+                self.assertEqual(server.output_folder(),folder.resolve())
                 for bad in ("relative",str(root/"missing"),"\x00"):
                     with self.assertRaises((ValueError,OSError)):server.save_folder(bad)
             self.assertEqual(server.safe_name("CON.mp4"),"_CON")

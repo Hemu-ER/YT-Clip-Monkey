@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import threading
 import urllib.request
 import webbrowser
@@ -99,6 +100,20 @@ def smoke():
     t=threading.Thread(target=httpd.serve_forever,daemon=True);t.start()
     try:
         if not same_helper(): raise RuntimeError('Loopback authentication failed')
+        # Test actual H.264/AAC generation and ffprobe using bundled binaries.
+        with tempfile.TemporaryDirectory() as tmp:
+            clip=Path(tmp)/'sample.mp4'
+            subprocess.run([server.ffmpeg_path(),'-nostdin','-v','error','-y',
+                            '-f','lavfi','-i','testsrc2=size=128x72:rate=25',
+                            '-f','lavfi','-i','sine=frequency=440:sample_rate=44100',
+                            '-t','1','-c:v','libx264','-pix_fmt','yuv420p','-c:a','aac',str(clip)],
+                           check=True,timeout=30,creationflags=server.console_flags())
+            result=subprocess.run([str(server.ROOT/'bin'/'ffprobe.exe'),'-v','error',
+                                   '-show_entries','stream=codec_name','-of','json',str(clip)],
+                                  capture_output=True,text=True,check=True,timeout=30,
+                                  creationflags=server.console_flags())
+            codecs={stream['codec_name'] for stream in json.loads(result.stdout)['streams']}
+            if codecs!={'h264','aac'}: raise RuntimeError('Bundled MP4 conversion failed')
         (server.DATA/'smoke.ok').write_text('PASS',encoding='ascii')
     finally:
         httpd.shutdown();httpd.server_close();t.join(3)
