@@ -1,4 +1,4 @@
-YT Clip Monkey v1.3 — Windows + Chrome + Tampermonkey
+YT Clip Monkey v1.3.1 — Windows + Chrome + Tampermonkey
 
 [한 번만 설치]
 1. 이 ZIP을 압축 해제하고 폴더를 원하는 위치에 둔다.
@@ -87,3 +87,5 @@ START.bat 등 런처 자체 변경 또는 API 호환성 변경은 새 설치 패
 폴더 선택에 tkinter가 필요하다(Windows 공식 Python 기본 구성). 누락된 경우 경로 직접 입력을 이용한다.
 저장 폴더는 기존 로컬 절대 경로만 지원하고 네트워크/장치 경로는 지원하지 않는다.
 정상 취소/실패 시 임시 파일을 정리하되 프로그램 강제 종료 시 .ytclip-* 작업 폴더가 남을 수 있다.
+
+[v1.3.1] 유튜브 Trusted Types 정책 호환 수정. HTML 문자열 삽입 대신 DOM 요소를 직접 생성한다. 기존 v1.3.0 로컬 도우미도 호환된다.

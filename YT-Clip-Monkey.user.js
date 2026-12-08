@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YT Clip Monkey
 // @namespace    local.yt-clip-monkey
-// @version      1.3.0
+// @version      1.3.1
 // @description  Save a selected YouTube clip using a local helper. Requires YT Clip Monkey Helper.
 // @description:ko 유튜브에서 시작점과 종료점을 지정해 로컬 도우미로 MP4를 저장합니다.
 // @match        https://www.youtube.com/*
@@ -16,11 +16,23 @@
 (() => {
   'use strict';
   const API = 'http://127.0.0.1:17943';
+  if (document.getElementById('yt-clip-monkey-root')) return;
   const root = document.createElement('div');
   root.id = 'yt-clip-monkey-root';
   const shadow = root.attachShadow({mode:'closed'});
-  shadow.innerHTML = `
-    <style>
+  // Construct trusted, static UI with DOM methods. No HTML parsing sinks or
+  // Trusted Types policy creation: works with YouTube's enforced Trusted Types.
+  function el(tag, attrs, ...children) {
+    const node = document.createElement(tag);
+    for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, value);
+    for (const child of children) {
+      if (typeof child === 'string') node.append(document.createTextNode(child));
+      else node.append(child);
+    }
+    return node;
+  }
+  shadow.append(
+    el("style", {}, `
       :host{all:initial;position:fixed;right:18px;bottom:20px;z-index:2147483640;font:14px system-ui,sans-serif;color:#eee}
       *{box-sizing:border-box}button,input,select{font:inherit}
       button{cursor:pointer;color:#f4f4f4;background:#333;border:1px solid #555;border-radius:7px;padding:8px 10px}
@@ -40,29 +52,83 @@
       #progress{width:100%;margin-top:8px;accent-color:#dc2626}
       .muted{font-size:12px;color:#aaa;margin:5px 0}.actions{display:flex;gap:6px;margin-top:8px}.actions button{flex:1}
       a{color:#ddd}button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid #9bd}
-    </style>
-    <section id="panel" hidden aria-label="구간 저장">
-      <h3>구간 저장 <button id="pair" class="link" type="button">연결 설정</button></h3>
-      <label for="start">시작 시간</label>
-      <div class="row"><input id="start" placeholder="0:00.000" value="0:00.000"><button id="markStart" type="button">현재 위치</button></div>
-      <div class="fine"><button id="s-1">−1초</button><button id="s-.1">−0.1</button><button id="s.1">+0.1</button><button id="s1">+1초</button></div>
-      <label for="end">종료 시간</label>
-      <div class="row"><input id="end" placeholder="0:10.000"><button id="markEnd" type="button">현재 위치</button></div>
-      <div class="fine"><button id="e-1">−1초</button><button id="e-.1">−0.1</button><button id="e.1">+0.1</button><button id="e1">+1초</button></div>
-      <div id="length">구간 길이 —</div>
-      <div class="actions"><button id="preview">구간 미리보기</button><button id="repeat" aria-pressed="false">반복 꺼짐</button><button id="whole">전체 구간</button></div>
-      <label for="quality">최대 화질 · MP4 <button id="refresh" class="link">화질 새로 확인</button></label>
-      <select id="quality"><option value="best">최고 화질</option><option value="4320">4320p (8K)</option><option value="2160">2160p (4K)</option><option value="1440">1440p (QHD)</option><option value="1080">1080p (FHD)</option><option value="720">720p (HD)</option><option value="480">480p</option><option value="360">360p</option><option value="240">240p</option><option value="144">144p</option></select>
-      <div id="qualityNote" class="muted">영상 화질 확인 전</div>
-      <label for="filename">파일명 · MP4</label><input id="filename" placeholder="영상 제목 + 구간" maxlength="160">
-      <div class="row"><span id="folderText">저장 폴더: 연결 확인 전</span><button id="settings" class="link">변경</button></div>
-      <div id="folderPanel" hidden><label for="folder">로컬 저장 폴더</label><input id="folder" placeholder="D:\\Videos\\Clips"><div class="actions"><button id="browse">폴더 선택</button><button id="saveFolder">경로 저장</button></div></div>
-      <button id="save" type="button">구간 다운로드</button>
-      <progress id="progress" max="100" hidden></progress><div class="actions"><button id="cancel" hidden>다운로드 취소</button><button id="openFolder" hidden>저장 폴더 열기</button></div>
-      <div id="connection" class="muted">도우미 연결 미확인</div><div id="status" role="status" aria-live="polite">시작점과 종료점을 지정해.</div>
-      <a id="setup" href="${API}/" target="_blank" rel="noopener noreferrer" style="font-size:12px">로컬 도우미 연결 페이지</a>
-    </section>
-    <button id="toggle" type="button" aria-expanded="false">✂ 구간 저장</button>`;
+    `),
+    el("section", {"id": "panel", "hidden": "", "aria-label": "구간 저장"},
+      el("h3", {},
+        "구간 저장",
+        el("button", {"id": "pair", "class": "link", "type": "button"}, "연결 설정")
+      ),
+      el("label", {"for": "start"}, "시작 시간"),
+      el("div", {"class": "row"},
+        el("input", {"id": "start", "placeholder": "0:00.000", "value": "0:00.000"}),
+        el("button", {"id": "markStart", "type": "button"}, "현재 위치")
+      ),
+      el("div", {"class": "fine"},
+        el("button", {"id": "s-1"}, "−1초"),
+        el("button", {"id": "s-.1"}, "−0.1"),
+        el("button", {"id": "s.1"}, "+0.1"),
+        el("button", {"id": "s1"}, "+1초")
+      ),
+      el("label", {"for": "end"}, "종료 시간"),
+      el("div", {"class": "row"},
+        el("input", {"id": "end", "placeholder": "0:10.000"}),
+        el("button", {"id": "markEnd", "type": "button"}, "현재 위치")
+      ),
+      el("div", {"class": "fine"},
+        el("button", {"id": "e-1"}, "−1초"),
+        el("button", {"id": "e-.1"}, "−0.1"),
+        el("button", {"id": "e.1"}, "+0.1"),
+        el("button", {"id": "e1"}, "+1초")
+      ),
+      el("div", {"id": "length"}, "구간 길이 —"),
+      el("div", {"class": "actions"},
+        el("button", {"id": "preview"}, "구간 미리보기"),
+        el("button", {"id": "repeat", "aria-pressed": "false"}, "반복 꺼짐"),
+        el("button", {"id": "whole"}, "전체 구간")
+      ),
+      el("label", {"for": "quality"},
+        "최대 화질 · MP4",
+        el("button", {"id": "refresh", "class": "link"}, "화질 새로 확인")
+      ),
+      el("select", {"id": "quality"},
+        el("option", {"value": "best"}, "최고 화질"),
+        el("option", {"value": "4320"}, "4320p (8K)"),
+        el("option", {"value": "2160"}, "2160p (4K)"),
+        el("option", {"value": "1440"}, "1440p (QHD)"),
+        el("option", {"value": "1080"}, "1080p (FHD)"),
+        el("option", {"value": "720"}, "720p (HD)"),
+        el("option", {"value": "480"}, "480p"),
+        el("option", {"value": "360"}, "360p"),
+        el("option", {"value": "240"}, "240p"),
+        el("option", {"value": "144"}, "144p")
+      ),
+      el("div", {"id": "qualityNote", "class": "muted"}, "영상 화질 확인 전"),
+      el("label", {"for": "filename"}, "파일명 · MP4"),
+      el("input", {"id": "filename", "placeholder": "영상 제목 + 구간", "maxlength": "160"}),
+      el("div", {"class": "row"},
+        el("span", {"id": "folderText"}, "저장 폴더: 연결 확인 전"),
+        el("button", {"id": "settings", "class": "link"}, "변경")
+      ),
+      el("div", {"id": "folderPanel", "hidden": ""},
+        el("label", {"for": "folder"}, "로컬 저장 폴더"),
+        el("input", {"id": "folder", "placeholder": "D:\\Videos\\Clips"}),
+        el("div", {"class": "actions"},
+          el("button", {"id": "browse"}, "폴더 선택"),
+          el("button", {"id": "saveFolder"}, "경로 저장")
+        )
+      ),
+      el("button", {"id": "save", "type": "button"}, "구간 다운로드"),
+      el("progress", {"id": "progress", "max": "100", "hidden": ""}),
+      el("div", {"class": "actions"},
+        el("button", {"id": "cancel", "hidden": ""}, "다운로드 취소"),
+        el("button", {"id": "openFolder", "hidden": ""}, "저장 폴더 열기")
+      ),
+      el("div", {"id": "connection", "class": "muted"}, "도우미 연결 미확인"),
+      el("div", {"id": "status", "role": "status", "aria-live": "polite"}, "시작점과 종료점을 지정해."),
+      el("a", {"id": "setup", "href": API + "/", "target": "_blank", "rel": "noopener noreferrer", "style": "font-size:12px"}, "로컬 도우미 연결 페이지")
+    ),
+    el("button", {"id": "toggle", "type": "button", "aria-expanded": "false"}, "✂ 구간 저장")
+  );
   const $ = id => shadow.getElementById(id);
   const status = msg => { $('status').textContent = msg; };
   let token = GM_getValue('pairingToken', '');
@@ -72,9 +138,9 @@
   function renderQualities(){
     const available = heights || defaultHeights;
     const all = [...new Set([...defaultHeights,...available, ...(preference==='best'?[]:[Number(preference)])])].filter(Number.isFinite).sort((a,b)=>b-a);
-    $('quality').replaceChildren(new Option('원본 최고 화질','best'));
+    $('quality').replaceChildren(el('option', {value:'best'}, '원본 최고 화질'));
     for(const h of all){
-      const option = new Option(h+'p'+(heights&&!available.includes(h)?' · 미지원':''),String(h));
+      const option = el('option', {value:String(h)}, h+'p'+(heights&&!available.includes(h)?' · 미지원':''));
       option.disabled=!!heights&&!available.includes(h);
       $('quality').add(option);
     }
