@@ -1,0 +1,12 @@
+.venv/
+.bin/
+Clips/
+.pairing-token
+.update.lock
+.update-backup/
+.update-stage-*/
+__pycache__/
+dist/
+release-config.json
+*.pyc
+.update-recovery
