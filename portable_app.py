@@ -12,6 +12,7 @@ import urllib.request
 import webbrowser
 
 import server
+import portable_update
 
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_VALUE = "YT Clip Monkey"
@@ -148,7 +149,11 @@ def smoke():
 def main():
     configure_logging()
     if '--smoke-test' in sys.argv:
-        try: return smoke()
+        try:
+            result=smoke()
+            store=portable_update.installed_store()
+            if store: store.ready()
+            return result
         except Exception:
             logging.exception('Portable smoke test failed')
             return 1
@@ -165,6 +170,36 @@ def main():
     import pystray
     thread=threading.Thread(target=httpd.serve_forever,daemon=True);thread.start()
     stopped=False
+    store=portable_update.installed_store()
+    checking=threading.Lock()
+    def check_updates(icon=None,manual=False):
+        if not store or not checking.acquire(blocking=False): return
+        try:
+            state,v=store.stage(server.VERSION)
+            if state=="ready" and icon:
+                icon.notify(f"v{v} 준비 완료. 도우미를 다시 시작하면 적용돼.","YT Clip Monkey")
+            elif state=="full" and icon:
+                icon.notify(f"v{v}는 새 포터블 설치 필요.","YT Clip Monkey")
+            elif manual and icon: icon.notify("현재 최신 버전이야.","YT Clip Monkey")
+        except Exception:
+            logging.exception("Update check failed")
+            if manual and icon: icon.notify("업데이트 확인 실패. 기존 버전은 유지돼.","YT Clip Monkey")
+        finally: checking.release()
+    def periodic(icon):
+        import time
+        while not stopped:
+            if store and store.enabled(): check_updates(icon)
+            for _ in range(3600):
+                if stopped: return
+                time.sleep(6)
+    def check_now(icon,item):
+        threading.Thread(target=check_updates,args=(icon,True),daemon=True).start()
+    def toggle_update(icon,item):
+        if store: store.toggle();icon.update_menu()
+    def tray_ready(icon):
+        icon.visible=True
+        if store: store.ready()
+        threading.Thread(target=periodic,args=(icon,),daemon=True).start()
 
     def open_setup(icon,item): webbrowser.open(SETUP)
     def open_folder(icon,item):
@@ -190,13 +225,15 @@ def main():
         pystray.MenuItem('연결 설정 열기',open_setup,default=True),
         pystray.MenuItem('저장 폴더 열기',open_folder),
         pystray.MenuItem('Windows 로그인 시 자동 실행',toggle_startup,checked=lambda item:startup_enabled()),
-        pystray.MenuItem('새 버전 확인',release_page),
+        pystray.MenuItem('업데이트 확인',check_now),
+        pystray.MenuItem('자동 업데이트 확인',toggle_update,checked=lambda item:bool(store and store.enabled())),
+        pystray.MenuItem('전체 설치 파일',release_page),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem('종료',exit_helper))
     icon=pystray.Icon('YTClipMonkey',make_icon(),f'YT Clip Monkey v{server.VERSION}',menu)
     logging.info('Portable helper started on loopback.')
     if not background: webbrowser.open(SETUP)
-    try: icon.run()
+    try: icon.run(setup=tray_ready)
     except Exception:
         logging.exception('Tray failed')
         if not background: notify_error('트레이 오류. data/helper.log를 확인해.')

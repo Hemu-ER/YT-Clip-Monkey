@@ -1,7 +1,9 @@
 // ==UserScript==
 // @name         YT Clip Monkey
 // @namespace    local.yt-clip-monkey
-// @version      1.5.0
+// @version      1.5.1
+// @updateURL    https://raw.githubusercontent.com/Hemu-ER/YT-Clip-Monkey/main/YT-Clip-Monkey.user.js
+// @downloadURL  https://raw.githubusercontent.com/Hemu-ER/YT-Clip-Monkey/main/YT-Clip-Monkey.user.js
 // @description  Save a selected YouTube video or Short using a local helper. Requires YT Clip Monkey Helper.
 // @description:ko 유튜브 일반 영상과 쇼츠에서 전체 또는 선택 구간을 로컬 도우미로 MP4 저장합니다.
 // @match        https://www.youtube.com/*

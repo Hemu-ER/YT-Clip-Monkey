@@ -75,7 +75,8 @@ def build():
     subprocess.run([sys.executable,'-m','PyInstaller','--noconfirm','--clean','--onedir',
         '--windowed','--name','YT-Clip-Monkey','--hidden-import','pystray._win32','--hidden-import','tkinter',
         '--add-data','YT-Clip-Monkey.user.js;.', '--add-data','portable-version.json;.',
-        'portable_app.py'],check=True)
+        *[arg for name in ('server.py','portable_app.py','YT-Clip-Monkey.user.js','portable-version.json') for arg in ('--add-data',name+';baseline')],
+        'portable_launcher.py'],check=True)
     dist=ROOT/'dist'/'YT-Clip-Monkey'
     bin_dir=dist/'bin';bin_dir.mkdir(exist_ok=True)
     notices=dist/'third-party';notices.mkdir(exist_ok=True)
@@ -94,6 +95,27 @@ def build():
         log=dist/'data'/'helper.log'
         if log.exists(): print(log.read_text(encoding='utf-8',errors='replace'))
         raise RuntimeError('Frozen Windows smoke test failed')
+    # Simulate a later app-only release using the same bundled launcher.
+    import portable_update as updater
+    with tempfile.TemporaryDirectory() as tmp:
+        fixture=Path(tmp)
+        for name in updater.FILES: shutil.copy2(ROOT/name,fixture/name)
+        old=json.loads((fixture/"portable-version.json").read_text())
+        test_version=VERSION.rsplit(".",1)[0]+"."+str(int(VERSION.rsplit(".",1)[1])+1)
+        old["version"]=test_version
+        (fixture/"portable-version.json").write_text(json.dumps(old),encoding="utf-8")
+        js=fixture/"YT-Clip-Monkey.user.js"
+        js.write_text(js.read_text(encoding="utf-8").replace("@version      "+VERSION,"@version      "+test_version),encoding="utf-8")
+        (fixture/"portable-update.json").write_bytes(updater.make_manifest(fixture))
+        store=updater.Store(dist,VERSION,ROOT)
+        assert store.stage(VERSION,lambda name,limit:(fixture/name).read_bytes())==("ready",test_version)
+        marker.unlink()
+        result=subprocess.run([str(dist/'YT-Clip-Monkey.exe'),'--smoke-test'],timeout=120)
+        state=store.state()
+        if result.returncode or not marker.is_file() or state.get("active")!=test_version or state.get("trial"):
+            log=dist/'data'/'helper.log'
+            if log.exists(): print(log.read_text(encoding='utf-8',errors='replace'))
+            raise RuntimeError('Frozen overlay update smoke test failed')
     shutil.rmtree(dist/'data')
     out=ROOT/'dist'/f'YT-Clip-Monkey-portable-v{VERSION}-windows-x64.zip'
     with ZipFile(out,'w',compression=ZIP_DEFLATED,compresslevel=6) as z:

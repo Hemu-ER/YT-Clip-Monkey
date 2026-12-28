@@ -6,7 +6,7 @@ from urllib.parse import urlsplit, parse_qs
 
 PORTABLE = getattr(sys, "frozen", False)
 ROOT = Path(sys.executable).resolve().parent if PORTABLE else Path(__file__).resolve().parent
-ASSETS = Path(sys._MEIPASS) if PORTABLE else ROOT
+ASSETS = Path(__file__).resolve().parent if PORTABLE else ROOT
 DATA = ROOT / "data" if PORTABLE else ROOT
 DATA.mkdir(exist_ok=True)
 OUT = DATA / "Clips"
@@ -438,7 +438,7 @@ class Handler(BaseHTTPRequestHandler):
             body = f"""<!doctype html><meta charset=utf-8><title>YT Clip Monkey</title>
 <style>body{{font:16px system-ui,sans-serif;background:#111827;color:#f8fafc;max-width:620px;margin:70px auto;padding:20px}}code{{display:block;background:#263346;padding:16px;overflow-wrap:anywhere;user-select:all}}p{{line-height:1.7}}a{{color:#93c5fd}}</style>
 <h1>YT Clip Monkey</h1><p>로컬 다운로드 도우미가 실행 중이야.</p>
-<p>{install_link}</p><p><a href="/install.user.js">로컬 사용자 스크립트 설치 (오프라인 대안)</a></p><h2>연결 키</h2><p>유튜브에서 처음 구간 저장을 누르면 아래 키를 입력해.</p><code>{html.escape(TOKEN)}</code>
+<p><a href="/install.user.js">현재 도우미 버전 사용자 스크립트 설치·업데이트</a></p><p>{install_link}</p><h2>연결 키</h2><p>유튜브에서 처음 구간 저장을 누르면 아래 키를 입력해.</p><code>{html.escape(TOKEN)}</code>
 <p>저장 폴더: <code>{html.escape(str(output_folder()))}</code></p><p>{("시스템 트레이에서 실행 중 · 다운로드 도중 종료하지 마." if PORTABLE else "다운로드 도중에는 실행 창을 닫지 마.")}</p>"""
             raw = body.encode("utf-8")
             self.send_response(200)

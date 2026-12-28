@@ -1,0 +1,22 @@
+{
+  "version": "1.5.1",
+  "launcher_version": 2,
+  "files": {
+    "server.py": {
+      "size": 27040,
+      "sha256": "5e9da626e4e0c90d68f385018cab300095414cc144c90e3d1e2b76b46022e6db"
+    },
+    "portable_app.py": {
+      "size": 11347,
+      "sha256": "9c4c083e50bf570f6210bb1df4b70982656a42622552b92bbc4cf99c2a2654ca"
+    },
+    "YT-Clip-Monkey.user.js": {
+      "size": 31735,
+      "sha256": "2d0ab7b7675748a638e9731e575fcd83ab26c49fe2252a732f45ecc569d46a69"
+    },
+    "portable-version.json": {
+      "size": 57,
+      "sha256": "0234649d7118b0af4879d2eecb6f23eabfd5a58f7252b71db9f806ac1e051c7d"
+    }
+  }
+}
