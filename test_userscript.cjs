@@ -9,6 +9,8 @@ class Element {
   addEventListener(event,cb){this.events[event]=cb;}
   setAttribute(k,v){this.attrs[k]=v;if(k==='id')this.id=v;if(k==='hidden')this.hidden=true;if(k==='value')this.value=v;}
   removeAttribute(k){delete this.attrs[k];this.value='';}
+  getAttribute(k){return this.attrs[k]??null;}
+  hasAttribute(k){return Object.hasOwn(this.attrs,k);}
   append(...children){this.children.push(...children);for(const child of children)if(child.tag==='#text')this.textContent+=child.textContent;}
   replaceChildren(...children){this.children=[];this.textContent='';this.append(...children);}
   add(opt){this.append(opt);}
@@ -22,10 +24,11 @@ const script=fs.readFileSync('YT-Clip-Monkey.user.js','utf8');
 const body=new Element('body');
 body.append=function(el){this.children.push(el);el.isConnected=true;};
 let jobResponses=[],jobHooks=[],ad=false,requests=[],ticks=[],values={pairingToken:'token',qualityPreference:'2160'},h=[1080,720,360],folder='D:\\Videos';
+let reels=[];
 const player={duration:120,currentTime:10.25,paused:true,play(){this.paused=false;return Promise.resolve()},pause(){this.paused=true}};
-const document={title:'Example - YouTube',createElement:tag=>new Element(tag),createTextNode:text=>{const n=new Element('#text');n.textContent=text;return n;},getElementById:id=>body.getElementById(id),body,querySelector(sel){return sel.includes('ad-showing')?(ad?{}:null):player;},addEventListener(){}};
+const document={title:'Example - YouTube',createElement:tag=>new Element(tag),createTextNode:text=>{const n=new Element('#text');n.textContent=text;return n;},getElementById:id=>body.getElementById(id),body,querySelector(sel){return sel.includes('ad-showing')?(ad?{}:null):player;},querySelectorAll(){return reels;},addEventListener(){}};
 const location={href:'https://www.youtube.com/watch?v=abcdefghijk'};
-const ctx={document,location,URL,GM_getValue:(k,v)=>values[k]??v,GM_setValue:(k,v)=>values[k]=v,
+const ctx={document,location,URL,window:{innerWidth:1280,innerHeight:800},GM_getValue:(k,v)=>values[k]??v,GM_setValue:(k,v)=>values[k]=v,
  GM_xmlhttpRequest(opts){
   requests.push(opts);const path=new URL(opts.url).pathname;let data,code=200;
   if(path==='/health')data={features:['formats'],folder};
@@ -93,5 +96,60 @@ const flush=()=>new Promise(r=>setImmediate(r));
   assert.match(nodes.jobStage.textContent,/다운로드 실패/);assert.match(nodes.jobDetail.textContent,/test failure/);
   jobResponses=[{state:'cancelled'}];await nodes.save.emit('click');
   assert.match(nodes.jobStage.textContent,/취소됨/);assert.equal(nodes.progress.hidden,true);
+  // Shorts keeps neighbouring preloaded players alive. Only the current active
+  // renderer may supply timestamps, including when the URL advances first.
+  function reel(id,duration,currentTime,top,active,source){
+    const node=new Element('ytd-reel-video-renderer');
+    if(id)node.setAttribute('video-id',id);
+    if(active)node.setAttribute('is-active','');
+    const video={duration,currentTime,currentSrc:source,paused:true,ended:false,
+      getBoundingClientRect(){return {left:400,right:800,top,bottom:top+700};},
+      closest(sel){return sel.includes('reel-video-renderer')?node:null;},
+      play(){this.paused=false;return Promise.resolve();},pause(){this.paused=true;}};
+    node.querySelector=sel=>sel.includes('video')?video:null;
+    node.matches=()=>false;
+    return {node,video,setTop(value){top=value;}};
+  }
+  const preload=reel('PRELOADabcd',31,1,850,false,'blob:preload');
+  const short1=reel('SHORT000001',17.2344,8,50,true,'blob:short1');
+  reels=[preload.node,short1.node];
+  location.href='https://www.youtube.com/shorts/SHORT000001';ticks[2]();await flush();
+  assert.equal(nodes.toggle.textContent,'✂ 쇼츠 저장');
+  assert.equal(nodes.start.value,'0:00.000');
+  assert.equal(nodes.end.value,'0:17.234');
+  await nodes.markStart.emit('click');assert.equal(nodes.start.value,'0:08.000');
+  await nodes.whole.emit('click');assert.equal(nodes.start.value,'0:00.000');
+  assert.equal(nodes.end.value,'0:17.234');
+  await nodes.preview.emit('click');
+  assert.equal(short1.video.currentTime,0);
+  short1.video.currentTime=17.2;ticks[1]();
+  short1.video.currentTime=0.02;ticks[1]();
+  assert.equal(short1.video.paused,true,'native loop stops preview');
+  await nodes.save.emit('click');
+  let shortReq=JSON.parse(requests.filter(r=>r.url.endsWith('/clip')).at(-1).data);
+  assert.equal(shortReq.video,'SHORT000001');assert.equal(shortReq.end,17.234);
+  assert.equal(shortReq.start,0);
+  // New URL, old active player still present: must not save old timestamps.
+  location.href='https://www.youtube.com/shorts/SHORT000002';ticks[2]();await flush();
+  assert.equal(nodes.end.value,'');assert.equal(nodes.save.disabled,true);
+  const prevRequests=requests.filter(r=>r.url.endsWith('/clip')).length;
+  await nodes.save.emit('click');
+  assert.equal(requests.filter(r=>r.url.endsWith('/clip')).length,prevRequests);
+  // Active player arrives before its metadata.
+  short1.node.removeAttribute('is-active');short1.setTop(-750);
+  const short2=reel('SHORT000002',NaN,0,50,true,'blob:short2');
+  reels=[short1.node,preload.node,short2.node];
+  ticks[2]();assert.equal(nodes.end.value,'');assert.equal(nodes.save.disabled,true);
+  short2.video.duration=9.125;ticks[2]();
+  assert.equal(nodes.start.value,'0:00.000');assert.equal(nodes.end.value,'0:09.125');
+  assert.equal(nodes.save.disabled,false);
+  short2.video.currentTime=2.25;await nodes.markStart.emit('click');ticks[2]();
+  assert.equal(nodes.start.value,'0:02.250','edit is not overwritten by polling');
+  await nodes.save.emit('click');
+  shortReq=JSON.parse(requests.filter(r=>r.url.endsWith('/clip')).at(-1).data);
+  assert.equal(shortReq.video,'SHORT000002');assert.equal(shortReq.start,2.25);assert.equal(shortReq.end,9.125);
+  location.href='https://www.youtube.com/watch?v=abcdefghijk';ticks[2]();await flush();
+  assert.equal(nodes.toggle.textContent,'✂ 구간 저장');assert.equal(nodes.end.value,'');
+  console.log('PASS: active Shorts, whole duration, native looping, SPA stale player guard, metadata delay, edit preservation, watch regression.');
   console.log('PASS: strict Trusted Types mock, DOM mount, duplicate prevention, format detection/fallback/restoration, folder, fine timing, preview, filename, download, SPA navigation.');
 })().catch(e=>{console.error(e);process.exitCode=1;});

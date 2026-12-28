@@ -1,9 +1,9 @@
 // ==UserScript==
 // @name         YT Clip Monkey
 // @namespace    local.yt-clip-monkey
-// @version      1.3.2
-// @description  Save a selected YouTube clip using a local helper. Requires YT Clip Monkey Helper.
-// @description:ko 유튜브에서 시작점과 종료점을 지정해 로컬 도우미로 MP4를 저장합니다.
+// @version      1.4.1
+// @description  Save a selected YouTube video or Short using a local helper. Requires YT Clip Monkey Helper.
+// @description:ko 유튜브 일반 영상과 쇼츠에서 전체 또는 선택 구간을 로컬 도우미로 MP4 저장합니다.
 // @match        https://www.youtube.com/*
 // @match        https://m.youtube.com/*
 // @grant        GM_xmlhttpRequest
@@ -151,6 +151,7 @@
   let token = GM_getValue('pairingToken', '');
   let active = false, previousVideo = '', activeJob = '', completedJob = '', heights = null, preference = GM_getValue('qualityPreference','1080'), formatSeq = 0, helperReady = false;
   let previewState = null, repeat = false, title = '';
+  let shortAutoRange = false, lastShortPlayer = null, lastShortSource = '', awaitingShort = null;
   let jobStarted = 0;
   function elapsed(){
     const seconds=Math.max(0,Math.floor((Date.now()-jobStarted)/1000));
@@ -188,6 +189,7 @@
       chosen===''?'선호 화질 이하의 영상이 없어. 다른 화질을 선택해.':
       chosen!==preference?'선호 '+preference+'p → '+chosen+'p (이 영상만)':
       '지원 최대 '+available[0]+'p';
+    if(isShort()) $('qualityNote').textContent+=' · 세로 영상 높이 기준';
   }
   async function health(){
     if(!token){helperReady=false;$('connection').textContent='연결 키 필요';return false;}
@@ -220,28 +222,31 @@
   }
   function range(){
     const a=parseTime($('start').value),b=parseTime($('end').value),v=player();
-    if(!v||!Number.isFinite(a)||!Number.isFinite(b)||a<0||b<=a||b>v.duration||!Number.isFinite(v.duration))return null;
+    if(!v||!Number.isFinite(a)||!Number.isFinite(b)||a<0||b<=a||b>v.duration+0.001||!Number.isFinite(v.duration))return null;
     return {a,b,v};
   }
   async function preview(){
     if(previewState){stopPreview();return;}
     const r=range();if(!r||adPlaying()){status('유효한 영상 구간을 지정해.');return;}
     const {a,b,v}=r;
-    v.currentTime=a;previewState={player:v,start:a,end:b,id:videoId()};
+    v.currentTime=a;previewState={player:v,start:a,end:Math.min(b,v.duration),id:videoId(),lastTime:a};
     $('preview').textContent='미리보기 중지';
     try{await v.play();}catch(e){stopPreview(false);status('미리보기 재생 실패');}
   }
   $('preview').addEventListener('click',preview);
   $('whole').addEventListener('click',()=>{
-    const v=player();if(!v||adPlaying()||!Number.isFinite(v.duration)||v.duration<=0||v.duration>7200){status('전체 구간은 2시간 이하의 일반 영상에서 지원해.');return;}
-    stopPreview();$('start').value=fmt(0);$('end').value=fmt(v.duration);updateLength();
+    if(!selectWhole()){status('영상 재생 정보를 기다려. 전체 구간은 2시간 이하만 지원해.');return;}
+    shortAutoRange=false;
   });
   $('repeat').addEventListener('click',()=>{repeat=!repeat;$('repeat').textContent=repeat?'반복 켜짐':'반복 꺼짐';$('repeat').setAttribute('aria-pressed',String(repeat));});
   function previewTick(){
     const p=previewState;if(!p)return;
     if(p.id!==videoId()||adPlaying()||p.player!==player()){stopPreview(false);return;}
-    if(p.player.currentTime>=p.end||p.player.ended){
-      if(repeat){p.player.currentTime=p.start;p.player.play().catch(()=>stopPreview(false));}
+    const now=p.player.currentTime;
+    const wrapped=isShort()&&now+0.15<p.lastTime&&p.lastTime>=p.end-0.25;
+    p.lastTime=now;
+    if(now>=p.end||p.player.ended||wrapped){
+      if(repeat){p.player.currentTime=p.start;p.lastTime=p.start;p.player.play().catch(()=>stopPreview(false));}
       else {p.player.currentTime=p.end;stopPreview();}
     }
   }
@@ -253,7 +258,7 @@
         const old=parseTime($(field).value),v=player();if(!Number.isFinite(old)||!v||!Number.isFinite(v.duration))return;
         const a=parseTime($('start').value),b=parseTime($('end').value);
         const next=Math.max(field==='end'&&Number.isFinite(a)?a+.001:0,Math.min(field==='start'&&Number.isFinite(b)?b-.001:v.duration,old+d));
-        $(field).value=fmt(next);updateLength();stopPreview();
+        shortAutoRange=false;$(field).value=fmt(next);updateLength();stopPreview();
       });
     }
   }
@@ -278,12 +283,57 @@
       url.pathname.startsWith('/shorts/') ? url.pathname.split('/')[2] : '';
     return /^[A-Za-z0-9_-]{11}$/.test(id || '') ? id : '';
   }
-  function adPlaying() {
+  function isShort() { return new URL(location.href).pathname.startsWith('/shorts/'); }
+  const reelSelector='ytd-reel-video-renderer, ytm-reel-video-renderer, ytm-shorts-lockup-view-model';
+  function reelId(reel) {
+    const value=reel?.getAttribute('video-id')||reel?.getAttribute('data-video-id')||'';
+    return /^[A-Za-z0-9_-]{11}$/.test(value)?value:'';
+  }
+  function visibleArea(node) {
+    const r=node.getBoundingClientRect();
+    return Math.max(0,Math.min(r.right,window.innerWidth)-Math.max(r.left,0))*
+      Math.max(0,Math.min(r.bottom,window.innerHeight)-Math.max(r.top,0));
+  }
+  function shortPlayer() {
+    const id=videoId();
+    const reels=[...document.querySelectorAll(reelSelector)];
+    const candidates=reels.map(reel=>({reel,v:reel.querySelector('video.html5-main-video, video'),id:reelId(reel)}))
+      .filter(c=>c.v && (!c.id||c.id===id));
+    // Active or ID-matched renderers take priority; hidden preloaded videos do not.
+    const active=candidates.filter(c=>['is-active','active'].some(attr=>c.reel.hasAttribute(attr)&&c.reel.getAttribute(attr)!=='false'));
+    const explicitWrongActive=reels.some(r=>reelId(r)&&reelId(r)!==id&&['is-active','active'].some(a=>r.hasAttribute(a)&&r.getAttribute(a)!=='false'));
+    const matching=candidates.filter(c=>c.id===id);
+    if(explicitWrongActive&&!active.length&&!matching.length)return null;
+    const pool=active.length?active:matching.length?matching:candidates;
+    const ranked=pool.map(c=>({...c,area:visibleArea(c.v)})).filter(c=>c.area>0).sort((a,b)=>b.area-a.area);
+    const selected=ranked[0];
+    if(!selected)return null;
+    // During SPA scrolling the old short can remain active for a moment.
+    // Never reuse its duration or submit its timestamps for the new URL.
+    if(awaitingShort && selected.id!==id && selected.v===awaitingShort.player &&
+      (selected.v.currentSrc||selected.v.src||'')===awaitingShort.source)return null;
+    awaitingShort=null;
+    lastShortPlayer=selected.v;lastShortSource=selected.v.currentSrc||selected.v.src||'';
+    return selected.v;
+  }
+  function adPlaying(v=player()) {
+    if(isShort()){
+      const reel=v?.closest(reelSelector);
+      return !!(reel?.querySelector('.ad-showing, .ad-interrupting')||reel?.matches('.ad-showing, .ad-interrupting')||
+        v?.closest('.ad-showing, .ad-interrupting'));
+    }
     return !!document.querySelector('#movie_player.ad-showing, #movie_player.ad-interrupting');
   }
   function player() {
+    if(isShort())return shortPlayer();
     return document.querySelector('#movie_player video.html5-main-video') ||
       document.querySelector('video.html5-main-video') || document.querySelector('video');
+  }
+  function selectWhole() {
+    const v=player();
+    if(!v||adPlaying(v)||!Number.isFinite(v.duration)||v.duration<=0||v.duration>7200)return false;
+    stopPreview();$('start').value=fmt(0);$('end').value=fmt(v.duration);updateLength();
+    return true;
   }
   function parseTime(input) {
     const s = input.trim();
@@ -317,27 +367,30 @@
         if(r.status===401){reject(new Error('연결 키가 맞지 않아. 연결 설정에서 다시 입력해.'));return;}
         reject(new Error(obj.error||'HTTP '+r.status));
       },
-      onerror:()=>reject(new Error('로컬 도우미에 연결할 수 없어. START.bat를 실행해.')),
+      onerror:()=>reject(new Error('로컬 도우미에 연결할 수 없어. YT-Clip-Monkey.exe 또는 START.bat를 실행해.')),
       ontimeout:()=>reject(new Error('로컬 도우미 응답 시간 초과.')),
       onabort:()=>reject(new Error('연결 중단'))
     }));
   }
   $('toggle').addEventListener('click',()=>{
+    sync();
     const open=$('panel').hidden;
     $('panel').hidden=!open; $('toggle').setAttribute('aria-expanded',String(open));
     if(open && token)refreshFormats();
-    if(open && !adPlaying() && !$('end').value && player() && Number.isFinite(player().duration)){
+    if(open && isShort()){if(shortAutoRange&&selectWhole())shortAutoRange=false;}
+    else if(open && !adPlaying() && !$('end').value && player() && Number.isFinite(player().duration)){
       const t=player().currentTime;
       $('start').value=fmt(t); $('end').value=fmt(Math.min(t+10,player().duration)); updateLength();
     }
   });
   $('pair').addEventListener('click',()=>{if(pair())refreshFormats();});
   for(const field of ['start','end']){
-    $(field).addEventListener('input',()=>{updateLength();stopPreview();});
+    $(field).addEventListener('input',()=>{shortAutoRange=false;updateLength();stopPreview();});
     $('mark'+(field==='start'?'Start':'End')).addEventListener('click',()=>{
+      sync();
       if(adPlaying()){status('광고가 끝난 후 시간을 지정해.');return;}
       const v=player();
-      if(v && Number.isFinite(v.currentTime)) {$(field).value=fmt(v.currentTime);updateLength();stopPreview();}
+      if(v && Number.isFinite(v.currentTime)) {shortAutoRange=false;$(field).value=fmt(v.currentTime);updateLength();stopPreview();}
       else status('영상의 재생 위치를 확인할 수 없어.');
     });
   }
@@ -346,6 +399,8 @@
     $(field).addEventListener(event,e=>e.stopPropagation());
   $('save').addEventListener('click',async()=>{
     if(active)return;
+    sync();
+    if(isShort()&&!player()){status('현재 쇼츠가 준비될 때까지 기다려.');return;}
     if(adPlaying()){status('광고가 끝난 후 다운로드해.');return;}
     const video=videoId(), start=parseTime($('start').value), end=parseTime($('end').value), v=player();
     if(!video || !Number.isFinite(start) || !Number.isFinite(end) || start<0 || end<=start || end-start>7200){
@@ -359,7 +414,7 @@
     jobStarted=Date.now();showJob('다운로드 준비','도우미 연결 중…');
     try{
       if(!await health())throw new Error('로컬 도우미에 연결해.');
-      if(video!==videoId())throw new Error('영상이 바뀌었어. 구간을 다시 지정해.');
+      if(video!==videoId()||(isShort()&&v!==player()))throw new Error('영상이 바뀌었어. 구간을 다시 지정해.');
       const quality=$('quality').value;
       if(!quality)throw new Error('지원하는 화질을 선택해.');
       const filename=$('filename').value.trim()||((title||document.title.replace(/ - YouTube$/,'' )||video)+' '+fmt(start).replaceAll(':','-')+'–'+fmt(end).replaceAll(':','-')).slice(0,160);
@@ -400,7 +455,23 @@
     const id=videoId(), visible=!!id||!$('jobCard').hidden;root.hidden=!visible;
     root.style.display=visible?'':'none';
     $('toggle').hidden=!id;if(!id)$('panel').hidden=true;
-    if(id!==previousVideo){stopPreview(false);previousVideo=id;formatSeq++;heights=null;title='';$('filename').value='';$('refresh').disabled=false;renderQualities();if(id&&!$('panel').hidden&&token)refreshFormats();$('start').value='0:00.000';$('end').value='';updateLength();if(!active)status('시작점과 종료점을 지정해.');}
+    if(id!==previousVideo){
+      const shorts=isShort();
+      stopPreview(false);
+      awaitingShort=shorts&&lastShortPlayer?{player:lastShortPlayer,source:lastShortSource}:null;
+      if(!shorts){lastShortPlayer=null;lastShortSource='';awaitingShort=null;}
+      previousVideo=id;formatSeq++;heights=null;title='';$('filename').value='';$('refresh').disabled=false;
+      $('start').value='0:00.000';$('end').value='';shortAutoRange=shorts;updateLength();renderQualities();
+      $('toggle').textContent=shorts?'✂ 쇼츠 저장':'✂ 구간 저장';
+      if(id&&!$('panel').hidden&&token)refreshFormats();
+      if(!active)status(shorts?'쇼츠 전체 또는 원하는 구간을 저장해.':'시작점과 종료점을 지정해.');
+    }
+    if(isShort()&&id){
+      // Track the active short even before the clip panel is opened.
+      const v=player();
+      if(shortAutoRange&&v&&selectWhole())shortAutoRange=false;
+      if(!active)$('save').disabled=!v||!Number.isFinite(v.duration)||v.duration<=0;
+    }else if(!active)$('save').disabled=false;
     if(!root.isConnected && document.body)document.body.append(root);
   }
   document.addEventListener('keydown',e=>{
@@ -410,5 +481,5 @@
   },true);
   sync();
   document.addEventListener('yt-navigate-finish',sync);
-  setInterval(sync,1200);
+  setInterval(sync,350);
 })();
