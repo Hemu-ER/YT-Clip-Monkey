@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YT Clip Monkey
 // @namespace    local.yt-clip-monkey
-// @version      1.4.1
+// @version      1.4.2
 // @description  Save a selected YouTube video or Short using a local helper. Requires YT Clip Monkey Helper.
 // @description:ko 유튜브 일반 영상과 쇼츠에서 전체 또는 선택 구간을 로컬 도우미로 MP4 저장합니다.
 // @match        https://www.youtube.com/*
@@ -284,10 +284,20 @@
     return /^[A-Za-z0-9_-]{11}$/.test(id || '') ? id : '';
   }
   function isShort() { return new URL(location.href).pathname.startsWith('/shorts/'); }
-  const reelSelector='ytd-reel-video-renderer, ytm-reel-video-renderer, ytm-shorts-lockup-view-model';
+  const reelSelector='ytd-reel-video-renderer, ytd-reel-video-renderer-cow, ytm-reel-video-renderer, ytm-reel-video-renderer-cow, ytm-shorts-lockup-view-model';
   function reelId(reel) {
     const value=reel?.getAttribute('video-id')||reel?.getAttribute('data-video-id')||'';
-    return /^[A-Za-z0-9_-]{11}$/.test(value)?value:'';
+    if(/^[A-Za-z0-9_-]{11}$/.test(value))return value;
+    // The current desktop Shorts carousel uses a COW renderer with no
+    // video-id or is-active attributes. Its own player title link identifies it.
+    const href=reel?.querySelector('a.ytp-title-link[href]')?.getAttribute('href');
+    if(href)try{
+      const u=new URL(href,location.href);
+      if(u.hostname!=='www.youtube.com'&&u.hostname!=='m.youtube.com')return '';
+      const id=u.pathname.startsWith('/shorts/')?u.pathname.split('/')[2]:u.pathname==='/watch'?u.searchParams.get('v'):'';
+      if(/^[A-Za-z0-9_-]{11}$/.test(id||''))return id;
+    }catch{}
+    return '';
   }
   function visibleArea(node) {
     const r=node.getBoundingClientRect();
@@ -304,7 +314,7 @@
     const explicitWrongActive=reels.some(r=>reelId(r)&&reelId(r)!==id&&['is-active','active'].some(a=>r.hasAttribute(a)&&r.getAttribute(a)!=='false'));
     const matching=candidates.filter(c=>c.id===id);
     if(explicitWrongActive&&!active.length&&!matching.length)return null;
-    const pool=active.length?active:matching.length?matching:candidates;
+    const pool=matching.length?matching:active.length?active:candidates;
     const ranked=pool.map(c=>({...c,area:visibleArea(c.v)})).filter(c=>c.area>0).sort((a,b)=>b.area-a.area);
     const selected=ranked[0];
     if(!selected)return null;
@@ -377,7 +387,7 @@
     const open=$('panel').hidden;
     $('panel').hidden=!open; $('toggle').setAttribute('aria-expanded',String(open));
     if(open && token)refreshFormats();
-    if(open && isShort()){if(shortAutoRange&&selectWhole())shortAutoRange=false;}
+    if(open && isShort()){if(shortAutoRange&&!$('end').value)selectWhole();}
     else if(open && !adPlaying() && !$('end').value && player() && Number.isFinite(player().duration)){
       const t=player().currentTime;
       $('start').value=fmt(t); $('end').value=fmt(Math.min(t+10,player().duration)); updateLength();
@@ -469,7 +479,7 @@
     if(isShort()&&id){
       // Track the active short even before the clip panel is opened.
       const v=player();
-      if(shortAutoRange&&v&&selectWhole())shortAutoRange=false;
+      if(shortAutoRange&&v&&!previewState&&Number.isFinite(v.duration)&&v.duration>0&&$('end').value!==fmt(v.duration))selectWhole();
       if(!active)$('save').disabled=!v||!Number.isFinite(v.duration)||v.duration<=0;
     }else if(!active)$('save').disabled=false;
     if(!root.isConnected && document.body)document.body.append(root);

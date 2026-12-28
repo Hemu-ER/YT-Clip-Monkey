@@ -148,6 +148,23 @@ const flush=()=>new Promise(r=>setImmediate(r));
   await nodes.save.emit('click');
   shortReq=JSON.parse(requests.filter(r=>r.url.endsWith('/clip')).at(-1).data);
   assert.equal(shortReq.video,'SHORT000002');assert.equal(shortReq.start,2.25);assert.equal(shortReq.end,9.125);
+  // Current YouTube COW carousel (verified in a real page): one reused player,
+  // no is-active or video-id attribute, current video is the title link.
+  const cow=reel('',14.5,0,50,false,'blob:reused');
+  cow.node.tag='ytd-reel-video-renderer-cow';
+  const titleLink=new Element('a');titleLink.setAttribute('href','https://www.youtube.com/shorts/COWSHORT001');
+  cow.node.querySelector=sel=>sel.startsWith('a.ytp-title-link')?titleLink:sel.includes('video')?cow.video:null;
+  location.href='https://www.youtube.com/shorts/COWSHORT001';reels=[cow.node];ticks[2]();await flush();
+  assert.equal(nodes.end.value,'0:14.500');
+  location.href='https://www.youtube.com/shorts/COWSHORT002';ticks[2]();
+  assert.equal(nodes.end.value,'');assert.equal(nodes.save.disabled,true);
+  titleLink.setAttribute('href','https://www.youtube.com/shorts/COWSHORT002');
+  cow.video.duration=21.5;ticks[2]();await flush();
+  assert.equal(nodes.end.value,'0:21.500');assert.equal(nodes.save.disabled,false);
+  cow.video.duration=21.75;ticks[2]();assert.equal(nodes.end.value,'0:21.750','whole range follows late metadata');
+  await nodes.save.emit('click');
+  shortReq=JSON.parse(requests.filter(r=>r.url.endsWith('/clip')).at(-1).data);
+  assert.equal(shortReq.video,'COWSHORT002');assert.equal(shortReq.end,21.75);
   location.href='https://www.youtube.com/watch?v=abcdefghijk';ticks[2]();await flush();
   assert.equal(nodes.toggle.textContent,'✂ 구간 저장');assert.equal(nodes.end.value,'');
   console.log('PASS: active Shorts, whole duration, native looping, SPA stale player guard, metadata delay, edit preservation, watch regression.');
