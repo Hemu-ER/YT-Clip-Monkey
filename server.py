@@ -20,6 +20,8 @@ PROCESSES = {}
 FORMATS = {}
 PICK_LOCK = threading.Lock()
 SETTINGS = DATA / "clip-settings.json"
+ENCODER = None
+MODES = ("auto", "fast", "precise")
 QUALITIES = ("best", "4320", "2160", "1440", "1080", "720", "480", "360", "240", "144")
 def output_folder():
     if SETTINGS.exists():
@@ -111,7 +113,8 @@ def probe(video):
     info=json.loads(p.stdout)
     heights=format_heights(info)
     if not heights: raise RuntimeError("다운로드 가능한 영상 화질이 없어.")
-    data={"heights":heights,"title":str(info.get("title",""))[:160]}
+    data={"heights":heights,"title":str(info.get("title",""))[:160],
+          "duration":info.get("duration"),"live":bool(info.get("is_live"))}
     with LOCK:
         if len(FORMATS)>=40: FORMATS.pop(next(iter(FORMATS)))
         FORMATS[video]=(time.monotonic(),data)
@@ -181,15 +184,106 @@ def validate(data):
         raise ValueError("Clip is shorter than one millisecond")
     return vid, start, end, quality
 
-def command(job, video, start, end, quality, stage=None):
+def options(data):
+    mode, whole = data.get("mode", "auto"), data.get("whole", False)
+    if not isinstance(mode, str) or mode not in MODES or type(whole) is not bool:
+        raise ValueError("Invalid download mode")
+    return mode, whole
+
+def whole_confirmed(video, start, end, requested):
+    if start != 0 or not requested:
+        return False
+    try:
+        info = probe(video)
+        duration = info.get("duration")
+        # YouTube metadata can round to seconds; do not expand ordinary manual ranges.
+        return not info.get("live") and type(duration) in (float, int) and abs(end-duration) <= 0.75
+    except Exception:
+        # Preserve section download if metadata is unavailable.
+        return False
+
+def ffprobe_path():
+    if PORTABLE:
+        return str(ROOT / "bin" / "ffprobe.exe")
+    return shutil.which("ffprobe")
+
+def inspect_media(path):
+    exe = ffprobe_path()
+    if not exe:
+        return None
+    result = subprocess.run([exe,"-v","error","-show_streams","-show_format","-of","json",str(path)],
+        capture_output=True,text=True,encoding="utf-8",errors="replace",timeout=25,creationflags=console_flags())
+    if result.returncode:
+        raise RuntimeError("영상 파일을 검사하지 못했어.")
+    return json.loads(result.stdout)
+
+def compatible(info):
+    if not info:
+        return False
+    streams = info.get("streams", [])
+    video = next((v for v in streams if v.get("codec_type") == "video" and not v.get("disposition",{}).get("attached_pic")), {})
+    audio = next((v for v in streams if v.get("codec_type") == "audio"), None)
+    return (video.get("codec_name") == "h264" and video.get("pix_fmt") == "yuv420p"
+        and bool(video.get("width")) and bool(video.get("height"))
+        and video["width"] % 2 == 0 and video["height"] % 2 == 0
+        and (audio is None or audio.get("codec_name") == "aac"))
+
+def encode_args(encoder="libx264"):
+    codec = {
+        "libx264": ["-preset","fast","-crf","18"],
+        "h264_nvenc": ["-preset","p4","-rc","vbr","-cq","19"],
+        "h264_qsv": ["-global_quality","19"],
+        "h264_amf": ["-quality","balanced","-rc","cqp","-qp_i","19","-qp_p","19"],
+    }[encoder]
+    return ["-vf","pad=ceil(iw/2)*2:ceil(ih/2)*2","-c:v",encoder,*codec,
+            "-pix_fmt","yuv420p","-c:a","aac","-b:a","192k"]
+
+def select_encoder():
+    global ENCODER
+    if ENCODER is not None:
+        return ENCODER
+    # A listed encoder is not evidence that a GPU/driver can actually use it.
+    # Probe a real tiny encode; cache only for the lifetime of this helper.
+    for candidate in ("h264_nvenc","h264_qsv","h264_amf") if os.name == "nt" else ():
+        try:
+            result = subprocess.run([ffmpeg_path(),"-nostdin","-v","error","-f","lavfi","-i",
+                "color=size=128x128:rate=30","-frames:v","3","-an",*encode_args(candidate),"-f","null","-"],
+                capture_output=True,timeout=5,creationflags=console_flags())
+            if result.returncode == 0:
+                ENCODER = candidate
+                return ENCODER
+        except (OSError,subprocess.SubprocessError):
+            pass
+    ENCODER = "libx264"
+    return ENCODER
+
+def command(job, video, start, end, quality, stage=None, mode="auto", whole=False, encoder="libx264"):
     stage = stage or OUT
     cap = "" if quality == "best" else f"[height<={quality}]"
-    return base_args()+["--no-mtime","--windows-filenames","--newline","--no-colors",
+    args = base_args()+["--no-mtime","--windows-filenames","--newline","--no-colors",
         "--encoding","utf-8","--ffmpeg-location",ffmpeg_path(),
         "--format",f"bv{cap}+ba/b{cap}","--merge-output-format","mkv",
-        "--download-sections",f"*{start:.3f}-{end:.3f}","--force-keyframes-at-cuts",
-        "--paths",str(stage),"--output","clip.%(ext)s",
+        "--format-sort","height,fps,vcodec:h264,acodec:aac"]
+    if whole:
+        # yt-dlp native HLS/DASH only: this does not parallelize FFmpeg or HTTP files.
+        args += ["--concurrent-fragments","4"]
+    else:
+        args += ["--download-sections",f"*{start:.3f}-{end:.3f}"]
+        output_args = ["-progress","pipe:1","-nostats","-f","matroska"]
+        if mode != "fast":
+            # Force precise cuts and produce the final codec on the first encode.
+            # Explicit muxer also covers single-format WebM sources.
+            args += ["--force-keyframes-at-cuts"]
+            output_args += encode_args(encoder)
+        args += ["--downloader-args","ffmpeg_o:"+" ".join(output_args)]
+    return args+["--paths",str(stage),"--output","clip.%(ext)s",
         "--print","after_move:YTCLIP_HEIGHT=%(height)s","--progress","--no-simulate","--",video_url(video)]
+
+def final_command(source, target, encoder=None):
+    args = [ffmpeg_path(),"-nostdin","-hide_banner","-loglevel","warning","-progress","pipe:1","-nostats",
+            "-i",str(source),"-map","0:v:0","-map","0:a:0?"]
+    args += ["-c","copy"] if encoder is None else encode_args(encoder)
+    return args+["-movflags","+faststart","-y",str(target)]
 
 def terminate(proc):
     if proc.poll() is not None: return
@@ -237,25 +331,61 @@ def run_job(job,args,phase,duration=None):
         proc.stdout.close()
         with LOCK: PROCESSES.pop(job,None)
 
-def worker(job,spec,out=None,name=""):
+def worker(job,spec,out=None,name="",mode="auto",whole=False):
+    global ENCODER
     try:
         out=checked_folder(str(out or output_folder()))
         video,start,end,quality=spec
+        with LOCK: JOBS[job].update(state="running",phase="다운로드 준비",mode=mode)
+        complete=whole_confirmed(video,start,end,whole)
+        encoder=select_encoder() if not complete and mode!="fast" else "libx264"
         with tempfile.TemporaryDirectory(prefix=".ytclip-",dir=out) as tmp:
             stage=Path(tmp)
-            run_job(job,command(job,*spec,stage=stage),"다운로드 및 구간 추출")
+            phase="전체 영상 다운로드" if complete else ("고속 구간 추출" if mode=="fast" else "다운로드 및 구간 추출")
+            def download(enc):
+                run_job(job,command(job,*spec,stage=stage,mode=mode,whole=complete,encoder=enc),phase,None if complete else end-start)
+            try:
+                download(encoder)
+            except RuntimeError:
+                if encoder == "libx264": raise
+                # Some drivers pass the small probe but reject larger inputs.
+                ENCODER="libx264"
+                for child in stage.iterdir():
+                    if child.is_file(): child.unlink()
+                download("libx264")
             files=[p for p in stage.glob("clip.*") if p.is_file() and p.suffix not in (".part",".ytdl") and p.stat().st_size]
             if len(files)!=1: raise RuntimeError("완성된 구간 영상을 찾을 수 없어.")
             target=stage/"finished.mp4"
-            run_job(job,[ffmpeg_path(),"-nostdin","-hide_banner","-loglevel","warning","-progress","pipe:1","-nostats","-i",str(files[0]),
-                "-map","0:v:0","-map","0:a:0?","-vf","pad=ceil(iw/2)*2:ceil(ih/2)*2",
-                "-c:v","libx264","-preset","fast","-crf","18","-pix_fmt","yuv420p",
-                "-c:a","aac","-b:a","192k","-movflags","+faststart","-y",str(target)],"MP4 호환 변환",end-start)
+            info=inspect_media(files[0])
+            copied=False
+            if compatible(info):
+                try:
+                    run_job(job,final_command(files[0],target),"MP4 무손실 포장",end-start)
+                    copied=True
+                except RuntimeError:
+                    target.unlink(missing_ok=True)
+            if not copied:
+                selected=select_encoder()
+                try:
+                    run_job(job,final_command(files[0],target,selected),"MP4 호환 변환",end-start)
+                except RuntimeError:
+                    if selected=="libx264": raise
+                    ENCODER="libx264"
+                    target.unlink(missing_ok=True)
+                    run_job(job,final_command(files[0],target,"libx264"),"MP4 CPU 변환",end-start)
             if not target.is_file() or not target.stat().st_size: raise RuntimeError("MP4 변환 실패")
+            final=inspect_media(target)
+            if final:
+                if not compatible(final): raise RuntimeError("완성 영상의 MP4 호환성 검사 실패")
+                duration=float(final.get("format",{}).get("duration",0))
+                if duration<=0: raise RuntimeError("완성 영상 길이가 잘못됐어.")
+                if not complete and mode!="fast" and abs(duration-(end-start))>0.35:
+                    raise RuntimeError("정밀 구간 길이가 요청 범위와 달라. 다른 화질로 다시 시도해.")
             with LOCK:
                 if JOBS[job].get("cancel"): raise InterruptedError()
                 result=publish_file(target,out,name or f"{video}_{start:.3f}-{end:.3f}")
-                JOBS[job].update(state="done",message=result.name,filename=result.name,folder=str(out),progress=100)
+                JOBS[job].update(state="done",message=result.name,filename=result.name,folder=str(out),progress=100,
+                    method="copy" if copied else "encode",whole=complete)
     except Exception as exc:
         with LOCK:
             if JOBS[job].get("cancel") or isinstance(exc,InterruptedError):
@@ -320,7 +450,7 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers(); self.wfile.write(raw); return
         if not self.authorized(): return
         if path.path == "/health":
-            self.respond(200, {"ok": True, "version":VERSION, "api_version":1, "folder":str(output_folder()),"features": ["settings","formats","cancel"]}); return
+            self.respond(200, {"ok": True, "version":VERSION, "api_version":1, "folder":str(output_folder()),"features": ["settings","formats","cancel","modes"]}); return
         if path.path == "/job":
             job = parse_qs(path.query).get("id", [""])[0]
             with LOCK:
@@ -365,6 +495,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.path!="/clip":
                 self.respond(404,{"error":"Unknown endpoint"}); return
             spec=validate(data)
+            mode,whole=options(data)
             out=checked_folder(str(output_folder()))
             name=safe_name(data.get("name",""))
         except Exception as exc:
@@ -378,7 +509,7 @@ class Handler(BaseHTTPRequestHandler):
                 del JOBS[next(iter(JOBS))]
             job = secrets.token_hex(5)
             JOBS[job] = {"state":"queued", "message":"Waiting..."}
-        threading.Thread(target=worker, args=(job,spec,out,name), daemon=True).start()
+        threading.Thread(target=worker, args=(job,spec,out,name,mode,whole), daemon=True).start()
         self.respond(202, {"id":job})
 
 def main():

@@ -9,6 +9,18 @@
 3. [Greasy Fork](https://greasyfork.org/ko/scripts/609683-yt-clip-monkey)에서 사용자 스크립트 설치.
 4. `START.bat` 실행, 로컬 페이지에서 연결 키 확인 및 유튜브 패널에서 등록.
 
+## v1.5.0 — 다운로드 최적화
+
+- 자동(기본): 전체 일반 영상·쇼츠는 메타데이터로 길이를 확인한 뒤 전체 다운로드, 지정 구간은 정밀 추출.
+- 고속: 부분 구간을 재인코딩하지 않고 키프레임 기준으로 추출 시도. 시작·종료 오차가 있을 수 있음.
+- 정밀: 부분 구간을 지정한 시각에 맞게 인코딩하고 실제 길이를 검증. 자동과 동일하게 전체 영상은 최적화.
+- H.264/AAC 8-bit yuv420p 호환 소스는 무손실 MP4 리먹싱. 미지원 코덱은 필요한 경우에만 변환.
+- Windows GPU 인코더(NVIDIA NVENC, Intel QSV, AMD AMF)를 실제 시험 인코딩으로 확인. 실패하면 CPU로 재시도.
+- 전체 다운로드에서 지원되는 네이티브 HLS/DASH 조각은 최대 4개 병렬 수신. 일반 HTTP 및 FFmpeg 구간 다운로드에는 적용되지 않음.
+- 화질은 기존 선택 상한 유지, 같은 높이·프레임률에서는 편집 호환 코덱 우선. GPU 및 원본 코덱에 따라 결과 용량·화질이 달라질 수 있음.
+- v1.5.0 사용자 스크립트와 **v1.5.0 도우미 모두** 업데이트해야 최적화 모드를 사용할 수 있음. 기존 도우미는 일반 다운로드로 동작.
+- [Windows 포터블 빌드](https://github.com/Hemu-ER/YT-Clip-Monkey/actions) 및 [포터블 사용법](PORTABLE.md). 스크립트는 [GitHub Raw](https://github.com/Hemu-ER/YT-Clip-Monkey/raw/refs/heads/main/YT-Clip-Monkey.user.js)에서도 설치 가능.
+
 ## 사용자 스크립트 v1.4.2 — 쇼츠 지원
 
 - 최신 쇼츠 캐러셀(COW) 및 기존 렌더러를 인식하고 활성 플레이어를 선택하여 전체 영상(기본값) 또는 직접 지정한 구간을 MP4로 저장.
@@ -46,4 +58,4 @@
 - `UPDATE.bat`: yt-dlp 엔진 업데이트.
 - Tampermonkey는 Greasy Fork에서 업데이트. 스크립트와 도우미를 함께 갱신한다.
 
-Python 테스트 13개 및 모의 DOM 테스트 통과. 실제 Windows/Chrome/Tampermonkey/YouTube 환경은 검증 필요.
+Python 회귀 테스트 및 모의 DOM 테스트 제공. Windows 포터블 CI에서는 실제 번들 엔진으로 합성 영상 구간 추출 및 MP4 리먹싱을 확인한다. 실제 YouTube 다운로드 속도·GPU별 성능은 현장 측정 필요.

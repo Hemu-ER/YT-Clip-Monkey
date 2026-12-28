@@ -114,6 +114,32 @@ def smoke():
                                   creationflags=server.console_flags())
             codecs={stream['codec_name'] for stream in json.loads(result.stdout)['streams']}
             if codecs!={'h264','aac'}: raise RuntimeError('Bundled MP4 conversion failed')
+            # Exercise the actual bundled yt-dlp + FFmpeg section path against
+            # self-generated media; never contact YouTube during CI.
+            from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+            from functools import partial
+            class QuietHandler(SimpleHTTPRequestHandler):
+                def log_message(self,*args): pass
+            local=ThreadingHTTPServer(('127.0.0.1',0),partial(QuietHandler,directory=tmp))
+            thread=threading.Thread(target=local.serve_forever,daemon=True);thread.start()
+            try:
+                stage=Path(tmp)/'section';stage.mkdir()
+                args=server.command('smoke','abcdefghijk',0.2,0.8,'best',stage=stage,mode='precise')
+                args[-1]=f'http://127.0.0.1:{local.server_port}/sample.mp4'
+                proc=subprocess.run(args, capture_output=True,text=True,encoding='utf-8',errors='replace',
+                                    timeout=45,creationflags=server.console_flags())
+                if proc.returncode: raise RuntimeError('Section extraction smoke test: '+proc.stderr[-2000:])
+                files=list(stage.glob('clip.*'))
+                if len(files)!=1: raise RuntimeError('Section output missing')
+                info=server.inspect_media(files[0])
+                if not server.compatible(info): raise RuntimeError('Section did not produce H.264/AAC')
+                if abs(float(info['format']['duration'])-.6)>.15: raise RuntimeError('Section length mismatch')
+                target=stage/'finished.mp4'
+                subprocess.run(server.final_command(files[0],target),check=True,timeout=15,
+                               stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,creationflags=server.console_flags())
+                if not server.compatible(server.inspect_media(target)): raise RuntimeError('Remux failed')
+            finally:
+                local.shutdown();local.server_close();thread.join(3)
         (server.DATA/'smoke.ok').write_text('PASS',encoding='ascii')
     finally:
         httpd.shutdown();httpd.server_close();t.join(3)

@@ -23,7 +23,7 @@ class Element {
 const script=fs.readFileSync('YT-Clip-Monkey.user.js','utf8');
 const body=new Element('body');
 body.append=function(el){this.children.push(el);el.isConnected=true;};
-let jobResponses=[],jobHooks=[],ad=false,requests=[],ticks=[],values={pairingToken:'token',qualityPreference:'2160'},h=[1080,720,360],folder='D:\\Videos';
+let modes=false,jobResponses=[],jobHooks=[],ad=false,requests=[],ticks=[],values={pairingToken:'token',qualityPreference:'2160'},h=[1080,720,360],folder='D:\\Videos';
 let reels=[];
 const player={duration:120,currentTime:10.25,paused:true,play(){this.paused=false;return Promise.resolve()},pause(){this.paused=true}};
 const document={title:'Example - YouTube',createElement:tag=>new Element(tag),createTextNode:text=>{const n=new Element('#text');n.textContent=text;return n;},getElementById:id=>body.getElementById(id),body,querySelector(sel){return sel.includes('ad-showing')?(ad?{}:null):player;},querySelectorAll(){return reels;},addEventListener(){}};
@@ -31,7 +31,7 @@ const location={href:'https://www.youtube.com/watch?v=abcdefghijk'};
 const ctx={document,location,URL,window:{innerWidth:1280,innerHeight:800},GM_getValue:(k,v)=>values[k]??v,GM_setValue:(k,v)=>values[k]=v,
  GM_xmlhttpRequest(opts){
   requests.push(opts);const path=new URL(opts.url).pathname;let data,code=200;
-  if(path==='/health')data={features:['formats'],folder};
+  if(path==='/health')data={features:modes?['formats','modes']:['formats'],folder};
   if(path==='/formats')data={heights:h,title:'Example'};
   if(path==='/settings'){folder=JSON.parse(opts.data).folder;data={folder};}
   if(path==='/clip'){code=202;data={id:'testjob'};}
@@ -55,6 +55,7 @@ const flush=()=>new Promise(r=>setImmediate(r));
   assert.equal(nodes.start.value,'0:10.250');assert.equal(nodes.end.value,'0:20.250');
   assert.equal(nodes.quality.value,'1080');assert.equal(values.qualityPreference,'2160');
   assert.equal(nodes.quality.options.find(o=>o.value==='2160').disabled,true);
+  assert.equal(nodes.mode.disabled,true);
   player.currentTime=25.52;await nodes.markStart.emit('click');
   player.currentTime=29.01;await nodes.markEnd.emit('click');
   assert.match(nodes.length.textContent,/3.490/);
@@ -125,10 +126,14 @@ const flush=()=>new Promise(r=>setImmediate(r));
   short1.video.currentTime=17.2;ticks[1]();
   short1.video.currentTime=0.02;ticks[1]();
   assert.equal(short1.video.paused,true,'native loop stops preview');
+  modes=true;await nodes.refresh.emit('click');await flush();
+  assert.equal(nodes.mode.disabled,false);
+  nodes.mode.value='fast';await nodes.mode.emit('change');
+  assert.equal(values.downloadMode,'fast');
   await nodes.save.emit('click');
   let shortReq=JSON.parse(requests.filter(r=>r.url.endsWith('/clip')).at(-1).data);
   assert.equal(shortReq.video,'SHORT000001');assert.equal(shortReq.end,17.234);
-  assert.equal(shortReq.start,0);
+  assert.equal(shortReq.start,0);assert.equal(shortReq.mode,'fast');assert.equal(shortReq.whole,true);
   // New URL, old active player still present: must not save old timestamps.
   location.href='https://www.youtube.com/shorts/SHORT000002';ticks[2]();await flush();
   assert.equal(nodes.end.value,'');assert.equal(nodes.save.disabled,true);
@@ -147,7 +152,7 @@ const flush=()=>new Promise(r=>setImmediate(r));
   assert.equal(nodes.start.value,'0:02.250','edit is not overwritten by polling');
   await nodes.save.emit('click');
   shortReq=JSON.parse(requests.filter(r=>r.url.endsWith('/clip')).at(-1).data);
-  assert.equal(shortReq.video,'SHORT000002');assert.equal(shortReq.start,2.25);assert.equal(shortReq.end,9.125);
+  assert.equal(shortReq.video,'SHORT000002');assert.equal(shortReq.start,2.25);assert.equal(shortReq.end,9.125);assert.equal(shortReq.whole,false);
   // Current YouTube COW carousel (verified in a real page): one reused player,
   // no is-active or video-id attribute, current video is the title link.
   const cow=reel('',14.5,0,50,false,'blob:reused');

@@ -52,7 +52,7 @@ class TestHelper(unittest.TestCase):
     def test_worker_real_subprocess(self):
         with tempfile.TemporaryDirectory() as folder:
             out=Path(folder)
-            def cmd(job,*spec,stage):
+            def cmd(job,*spec,stage,**kwargs):
                 return [shutil.which("ffmpeg"),"-v","error","-y","-f","lavfi","-i","testsrc2=size=128x72:rate=25","-t","1.5","-c:v","libvpx-vp9",str(stage/"clip.webm")]
             server.JOBS["testjob"]={"state":"queued"}
             with patch.object(server,"command",side_effect=cmd):
@@ -88,6 +88,58 @@ class TestHelper(unittest.TestCase):
         self.assertEqual(c[c.index("--download-sections")+1],"*1.200-4.500")
         self.assertEqual(c[-1],"https://www.youtube.com/watch?v=abcdefghijk")
         self.assertIn("--force-keyframes-at-cuts",c);self.assertIn("height<=2160",c[c.index("--format")+1])
+    def test_mode_options(self):
+        self.assertEqual(server.options({}),("auto",False))
+        self.assertEqual(server.options({"mode":"fast","whole":True}),("fast",True))
+        for data in ({"mode":"unknown"},{"mode":[]},{"whole":1}):
+            with self.assertRaises(ValueError): server.options(data)
+        with patch.object(server,"probe",return_value={"duration":15,"live":False}):
+            self.assertTrue(server.whole_confirmed("abcdefghijk",0,15.5,True))
+            self.assertFalse(server.whole_confirmed("abcdefghijk",0,14,True))
+            self.assertFalse(server.whole_confirmed("abcdefghijk",1,15,True))
+            self.assertFalse(server.whole_confirmed("abcdefghijk",0,15,False))
+        with patch.object(server,"probe",return_value={"duration":15,"live":True}):
+            self.assertFalse(server.whole_confirmed("abcdefghijk",0,15,True))
+        with patch.object(server,"ffmpeg_path",return_value="ffmpeg"),patch.object(server,"runtime",return_value="node:node"):
+            full=server.command("test","abcdefghijk",0,15,"1080",whole=True)
+            fast=server.command("test","abcdefghijk",1,4,"1080",mode="fast")
+            precise=server.command("test","abcdefghijk",1,4,"1080",mode="precise",encoder="h264_nvenc")
+        self.assertNotIn("--download-sections",full);self.assertIn("--concurrent-fragments",full)
+        self.assertNotIn("--force-keyframes-at-cuts",fast);self.assertIn("--download-sections",fast)
+        self.assertIn("--force-keyframes-at-cuts",precise)
+        self.assertIn("h264_nvenc",precise[precise.index("--downloader-args")+1])
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"),"FFmpeg required")
+    def test_copy_complete_and_precise(self):
+        with tempfile.TemporaryDirectory() as folder:
+            out=Path(folder)
+            def cmd(job,*spec,stage,**kwargs):
+                return [shutil.which("ffmpeg"),"-v","error","-y","-f","lavfi","-i",
+                    "testsrc2=size=72x128:rate=25","-f","lavfi","-i","sine=frequency=400","-t","1.5",
+                    "-c:v","libx264","-pix_fmt","yuv420p","-c:a","aac",str(stage/"clip.mkv")]
+            for mode,whole in (("auto",True),("precise",False)):
+                server.JOBS[mode]={"state":"queued"}
+                with patch.object(server,"command",side_effect=cmd) as command,patch.object(server,"probe",return_value={"duration":1.5}),patch.object(server,"select_encoder",return_value="libx264"):
+                    server.worker(mode,("abcdefghijk",0,1.5,"1080"),out,mode,mode,whole)
+                self.assertEqual(server.JOBS[mode]["state"],"done",server.JOBS)
+                self.assertEqual(server.JOBS[mode]["method"],"copy")
+                self.assertEqual(command.call_args.kwargs["whole"],whole)
+                self.assertTrue(server.compatible(server.inspect_media(out/(mode+".mp4"))))
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"),"FFmpeg required")
+    def test_gpu_failure_fallback(self):
+        with tempfile.TemporaryDirectory() as folder:
+            out=Path(folder)
+            def cmd(job,*spec,stage,encoder,**kwargs):
+                if encoder!="libx264":
+                    return [sys.executable,"-c","raise SystemExit(1)"]
+                return [shutil.which("ffmpeg"),"-v","error","-y","-f","lavfi","-i",
+                    "testsrc2=size=128x72:rate=25","-t","1","-c:v","libx264","-pix_fmt","yuv420p",str(stage/"clip.mkv")]
+            server.JOBS["gpu"]={"state":"queued"}
+            try:
+                with patch.object(server,"command",side_effect=cmd) as command,patch.object(server,"select_encoder",return_value="h264_nvenc"):
+                    server.worker("gpu",("abcdefghijk",0,1,"1080"),out,"gpu")
+                self.assertEqual(server.JOBS["gpu"]["state"],"done",server.JOBS)
+                self.assertEqual([call.kwargs["encoder"] for call in command.call_args_list],["h264_nvenc","libx264"])
+            finally: server.ENCODER=None
     def test_http(self):
         server.TOKEN="test-secret";h=server.ThreadingHTTPServer(("127.0.0.1",0),server.Handler)
         threading.Thread(target=h.serve_forever,daemon=True).start()

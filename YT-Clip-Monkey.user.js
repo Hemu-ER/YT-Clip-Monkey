@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YT Clip Monkey
 // @namespace    local.yt-clip-monkey
-// @version      1.4.2
+// @version      1.5.0
 // @description  Save a selected YouTube video or Short using a local helper. Requires YT Clip Monkey Helper.
 // @description:ko 유튜브 일반 영상과 쇼츠에서 전체 또는 선택 구간을 로컬 도우미로 MP4 저장합니다.
 // @match        https://www.youtube.com/*
@@ -112,6 +112,13 @@
         el("option", {"value": "144"}, "144p")
       ),
       el("div", {"id": "qualityNote", "class": "muted"}, "영상 화질 확인 전"),
+      el("label", {"for": "mode"}, "저장 방식"),
+      el("select", {"id": "mode"},
+        el("option", {"value": "auto"}, "자동 최적화 (권장)"),
+        el("option", {"value": "fast"}, "고속 · 구간 오차 허용"),
+        el("option", {"value": "precise"}, "정밀 · 정확한 구간")
+      ),
+      el("div", {"id": "modeNote", "class": "muted"}, "전체 영상은 빠르게, 지정 구간은 정밀하게 저장"),
       el("label", {"for": "filename"}, "파일명 · MP4"),
       el("input", {"id": "filename", "placeholder": "영상 제목 + 구간", "maxlength": "160"}),
       el("div", {"class": "row"},
@@ -150,6 +157,18 @@
   const status = msg => { $('status').textContent = msg; };
   let token = GM_getValue('pairingToken', '');
   let active = false, previousVideo = '', activeJob = '', completedJob = '', heights = null, preference = GM_getValue('qualityPreference','1080'), formatSeq = 0, helperReady = false;
+  let modeSupported=false, mode=GM_getValue('downloadMode','auto');
+  if(!['auto','fast','precise'].includes(mode))mode='auto';
+  $('mode').value=mode;
+  function renderMode(){
+    $('mode').disabled=!modeSupported;
+    $('modeNote').textContent=!modeSupported?'v1.5.0 도우미에서 최적화 지원':
+      mode==='fast'?'구간 시작·종료가 키프레임에 따라 달라질 수 있어.':
+      mode==='precise'?'부분 영상은 정밀하게 자르고 MP4로 저장.':
+      '전체 영상은 빠르게, 지정 구간은 정밀하게 저장';
+  }
+  $('mode').addEventListener('change',()=>{mode=$('mode').value;GM_setValue('downloadMode',mode);renderMode();});
+  renderMode();
   let previewState = null, repeat = false, title = '';
   let shortAutoRange = false, lastShortPlayer = null, lastShortSource = '', awaitingShort = null;
   let jobStarted = 0;
@@ -195,6 +214,7 @@
     if(!token){helperReady=false;$('connection').textContent='연결 키 필요';return false;}
     let h;try{h=await request('GET','/health');}catch(e){helperReady=false;$('connection').textContent='도우미 연결 실패';throw e;}
     helperReady=Array.isArray(h.features)&&h.features.includes('formats');
+    modeSupported=helperReady&&h.features.includes('modes');renderMode();
     if(!helperReady){$('connection').textContent='도우미 업데이트 필요';throw new Error('로컬 도우미를 v1.3.0 이상으로 업데이트해.');}
     $('connection').textContent='도우미 연결됨 · v'+(h.version||'1.3.0');
     updateFolder(h.folder);return true;
@@ -405,7 +425,7 @@
     });
   }
   // Do not let keyboard shortcuts from the player process timestamp typing.
-  for(const field of ['start','end','quality','filename','folder']) for(const event of ['keydown','keypress','keyup'])
+  for(const field of ['start','end','quality','mode','filename','folder']) for(const event of ['keydown','keypress','keyup'])
     $(field).addEventListener(event,e=>e.stopPropagation());
   $('save').addEventListener('click',async()=>{
     if(active)return;
@@ -428,7 +448,10 @@
       const quality=$('quality').value;
       if(!quality)throw new Error('지원하는 화질을 선택해.');
       const filename=$('filename').value.trim()||((title||document.title.replace(/ - YouTube$/,'' )||video)+' '+fmt(start).replaceAll(':','-')+'–'+fmt(end).replaceAll(':','-')).slice(0,160);
-      const {id}=await request('POST','/clip',{video,start,end,quality,name:filename});
+      const whole=!!v&&Number.isFinite(v.duration)&&start===0&&Math.abs(end-v.duration)<=0.001;
+      const payload={video,start,end,quality,name:filename};
+      if(modeSupported)Object.assign(payload,{mode,whole});
+      const {id}=await request('POST','/clip',payload);
       activeJob=id;$('cancel').hidden=false;$('cancel').disabled=false;showJob('작업 시작','다운로드 준비 중…');
       let retries=0;
       while(true){
@@ -442,7 +465,7 @@
           await new Promise(r=>setTimeout(r,1500));
           continue;
         }
-        if(job.state==='done'){completedJob=id;$('openFolder').hidden=false;const detail=(job.height?job.height+'p · ':'')+job.filename;status('저장 완료 · '+detail);showJob('저장 완료',detail,100,'done');break;}
+        if(job.state==='done'){completedJob=id;$('openFolder').hidden=false;const detail=(job.height?job.height+'p · ':'')+job.filename+(job.method==='copy'?' · 무손실 MP4':'');status('저장 완료 · '+detail);showJob('저장 완료',detail,100,'done');break;}
         if(job.state==='cancelled'){status('다운로드 취소됨');showJob('다운로드 취소됨','',null,'cancelled');break;}
         if(job.state==='error'){status('실패 · '+job.message);showJob('다운로드 실패',job.message||'알 수 없는 오류',null,'error');break;}
         const phase=job.state==='queued'?'작업 대기':(job.phase||'처리 중');
@@ -451,7 +474,8 @@
         const message=String(job.message||'');
         const speed=message.match(/\bat\s+(\S+\/s)/i)?.[1];
         const eta=message.match(/\bETA\s+([\d:]+)/i)?.[1];
-        const detail=phase==='MP4 호환 변환'?'영상 변환 중 · 현재 단계 기준':
+        const detail=phase==='MP4 무손실 포장'?'재인코딩 없이 MP4 정리 중':
+          phase.includes('변환')?'영상 변환 중 · 현재 단계 기준':
           [speed?'속도 '+speed:'',eta?'단계 예상 시간 '+eta:''].filter(Boolean).join(' · ')||
           (progress===null?'진행률 미제공 · 처리 중':'현재 다운로드 단계 기준');
         showJob(phase,detail,progress);
